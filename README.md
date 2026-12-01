@@ -1,0 +1,66 @@
+# DataLens
+
+Drop in a CSV, Excel, Word, PDF or JSON file. Browse it as a table, query it with read-only SQL, ask a question in plain English, and see the answer as a chart. One Python file, no pip install, no account, nothing leaves your machine.
+
+![Light mode](docs/01-light-data.svg)
+
+## Why
+
+Most people with a spreadsheet and a question do not want to set up a database, a notebook or a paid AI service. DataLens merges three good ideas into one small tool (see [NOTICE.md](NOTICE.md)):
+
+- **File to table** (markitdown idea): `.csv .tsv .xlsx .docx .pdf .json` all become SQLite tables. Word tables become tables, Word and PDF text becomes a `text` table, every Excel sheet becomes its own table.
+- **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
+- **Ask in English** (Vanna idea): "top 5 product by revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. Rule-based, so it is free, instant and private. It is not an LLM and says so.
+
+Extras: a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
+
+## Run
+
+```
+python3 datalens.py sample/sales.csv        # Python 3.9+, no dependencies
+# open http://127.0.0.1:8765
+```
+
+PDF text needs the `pdftotext` tool (poppler) on your PATH. Everything else is pure standard library.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | 8765 | Port |
+| `HOST` | 127.0.0.1 | Bind address. Any other value forces a token |
+| `TOKEN` | none | Require `Authorization: Bearer` or `/?token=` (sets a cookie) |
+| `MAX_UPLOAD_MB` | 20 | Upload size cap |
+
+## Screenshots
+
+| Ask, dark | SQL, light |
+|---|---|
+| ![](docs/02-dark-ask.svg) | ![](docs/03-light-sql.svg) |
+
+| Profile, dark | Mobile ask | Mobile dark |
+|---|---|---|
+| ![](docs/04-dark-profile.svg) | ![](docs/05-mobile-ask.svg) | ![](docs/06-mobile-dark-data.svg) |
+
+The sample data in `sample/sales.csv` is synthetic.
+
+## Security notes
+
+- SQL: one `SELECT`/`WITH` only, enforced by `sqlite3.set_authorizer` (no writes, `ATTACH`, `PRAGMA` or extensions), plus a 5,000 row cap.
+- Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected, files are parsed in memory and never written to disk or executed.
+- UI renders all data with `textContent` (no HTML injection), strict CSP, `nosniff`, `no-store`, frame-deny.
+- CSV export prefixes cells starting with `= + - @` to block spreadsheet formula injection.
+- Data lives in memory only and is gone when the server stops.
+
+## Limits
+
+- Plain-English questions cover aggregates, top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
+- Scanned PDFs need OCR first. Tables inside PDFs are read as text lines, not as tables.
+
+## Tests
+
+```
+python3 test.py        # 10 checks; the xlsx check needs openpyxl only to build its test file
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Upstream credits in [NOTICE.md](NOTICE.md).
