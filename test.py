@@ -83,6 +83,52 @@ class T(unittest.TestCase):
     def test_ambiguity_notes(self):
         t = d.ingest("m.csv", b"region,sales,cost\nA,1,2\nB,3,4\n")[0]
         _, _, notes = d.ask("top 2 region by margin", t); self.assertTrue(any("No number column" in n for n in notes))
+    def _xlsx(self, sheet_xml, shared=None):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        if shared: z.writestr("xl/sharedStrings.xml", shared)
+        z.close(); return b.getvalue()
+    def test_xlsx_empty_row_bomb_is_fast_and_bounded(self):
+        import time, resource
+        xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + '<row r="1"/>' * 3_000_000 + '</sheetData></worksheet>'
+        data = self._xlsx(xml); t0 = time.time()
+        try: d.ingest("bomb.xlsx", data)
+        except ValueError: pass
+        self.assertLess(time.time() - t0, 20); self.assertLess(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 600)
+    def test_xlsx_many_rows_streams_and_notes(self):
+        rows = "".join(f'<row r="{i}"><c r="A{i}"><v>{i}</v></c><c r="B{i}" t="inlineStr"><is><t>x</t></is></c></row>' for i in range(1, 250001))
+        data = self._xlsx('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + rows + '</sheetData></worksheet>')
+        t = d.ingest("big.xlsx", data)[0]; self.assertLessEqual(d.run_sql(f"select count(*) from {t}")["rows"][0][0], 200000)
+        self.assertTrue(d.META[t]["notes"])
+    def test_xlsx_shared_strings(self):
+        data = self._xlsx('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>5</v></c></row></sheetData></worksheet>',
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>city</t></si><si><t>n</t></si><si><t>Cairo</t></si></sst>')
+        t = d.ingest("s.xlsx", data)[0]; self.assertEqual(d.run_sql(f"select city, n from {t}")["rows"], [("Cairo", 5.0)])
+    def test_wide_csv_is_capped_and_fast(self):
+        import time
+        data = (",".join(f"c{i}" for i in range(1000)) + "\n" + "\n".join(",".join(["1.5"] * 1000) for _ in range(10000))).encode(); t0 = time.time()
+        t = d.ingest("wide.csv", data)[0]; self.assertLess(time.time() - t0, 30); self.assertTrue(d.META[t]["notes"])
+    def test_json_many_keys_fast(self):
+        import time
+        data = json.dumps([{f"k{i}_{j}": 1 for i in range(50)} for j in range(2000)]).encode(); t0 = time.time()
+        d.ingest("k.json", data); self.assertLess(time.time() - t0, 20)
+    def test_num_rejects_nonfinite(self):
+        for v in ["nan", "inf", "-inf", "1e999", "1_000", "Infinity"]: self.assertIsNone(d.num(v), v)
+        self.assertEqual(d.num("1,234.5"), 1234.5)
+    def test_csv_giant_field(self):
+        d.ingest("g.csv", b"a\n" + b"x" * 500000 + b"\n")
+    def test_grouped_count(self):
+        t = d.ingest("s.csv", b"region,amount\nA,10\nA,20\nB,5\n")[0]
+        for q in ["count by region", "how many rows per region", "number of orders by region"]:
+            sql, _, _n = d.ask(q, t); self.assertIn("COUNT(*)", sql, q); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 2, "B": 1}, q)
+        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 30.0, "B": 5.0})
+    def test_truncated_flag_is_correct(self):
+        t = d.ingest("big.csv", b"a\n" + b"1\n" * 6001)[0]
+        r = d.run_sql(f"select * from {t}"); self.assertEqual(len(r["rows"]), 5000); self.assertTrue(r["truncated"])
+        r = d.run_sql(f"select * from {t} limit 5000"); self.assertFalse(r["truncated"])
+        self.assertEqual(d.to_csv(t).count("\n"), 6002)   # export is the full table: header + 6001 rows
     def test_bad_inputs(self):
         for name, data in [("x.exe", b"MZ"), ("x.xlsx", b"notzip"), ("x.json", b"{}"), ("x.csv", b"")]:
             with self.assertRaises(Exception, msg=name): d.ingest(name, data)
@@ -126,6 +172,9 @@ class HTTPTests(unittest.TestCase):
     def test_security_headers_and_no_store(self):
         import http.client
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5); c.request("GET", "/api/tables", headers={"Authorization": "Bearer tok123"}); r = c.getresponse(); r.read()
+        csp = r.getheader("Content-Security-Policy"); self.assertNotIn("unsafe-inline", csp); self.assertIn("script-src 'self'", csp)
+        self.assertEqual(self.req("GET", "/app.js", headers={"Authorization": "Bearer tok123"})[0], 200); self.assertEqual(self.req("GET", "/app.css", headers={"Authorization": "Bearer tok123"})[0], 200)
+        self.assertNotIn(b"<script>", self.req("GET", "/", headers={"Authorization": "Bearer tok123"})[1]); self.assertNotIn(b"style=", self.req("GET", "/", headers={"Authorization": "Bearer tok123"})[1])
         for h in ("Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options"): self.assertTrue(r.getheader(h))
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
     def test_stalled_client_is_dropped(self):
