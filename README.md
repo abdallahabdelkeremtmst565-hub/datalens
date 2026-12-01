@@ -12,7 +12,7 @@ Most people with a spreadsheet and a question do not want to set up a database, 
 - **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
 - **Ask in English** (Vanna idea): "top 5 product by revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. Rule-based, so it is free, instant and private. It is not an LLM and says so.
 
-Extras: **Joins** (suggests joins between files that share a column), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
+Extras: **Joins** (suggests joins between files that share a column), bar/line chart switch, saved questions (kept in your browser only), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
 
 ## Run
 
@@ -40,19 +40,34 @@ PDF text needs the `pdftotext` tool (poppler) on your PATH. Everything else is p
 |---|---|---|
 | ![](docs/04-dark-profile.svg) | ![](docs/05-mobile-ask.svg) | ![](docs/06-mobile-dark-data.svg) |
 
+Ambiguous questions get a "Check:" note:
+
+![](docs/07-ask-check-note.svg)
+
+Line chart in dark mode:
+
+![](docs/08-dark-line-chart.svg)
+
 The sample data in `sample/sales.csv` is synthetic.
 
 ## Security notes
 
 - SQL: one `SELECT`/`WITH` only, enforced by `sqlite3.set_authorizer` (no writes, `ATTACH`, `PRAGMA` or extensions), plus a 5,000 row cap.
-- Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected, files are parsed in memory and never written to disk or executed.
+- Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected (any encoding). Files are parsed in memory and fed to `pdftotext` through a pipe, so DataLens itself writes no upload to disk. Nothing is executed.
 - UI renders all data with `textContent` (no HTML injection), strict CSP, `nosniff`, `no-store`, frame-deny.
 - CSV export prefixes cells starting with `= + - @` to block spreadsheet formula injection.
 - Every query runs on its own read-only connection with a time limit (`QUERY_SECONDS`, default 3), so a slow query cannot block others. `zeroblob`/`randomblob`/`load_extension` are denied.
 - Host header allow-list (DNS rebinding) and same-origin check on POST; client socket timeout; limits on columns (1000), sheets (50), tables (100).
 - Data lives in memory only and is gone when the server stops.
 
+## Using it beyond your own machine
+
+The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to another address, a token is required, but the token and your data cross the network unencrypted. Put it behind an HTTPS reverse proxy (Caddy, nginx) or an SSH tunnel, and set `ALLOWED_HOSTS` to the hostname you use.
+
 ## Limits
+
+- Files are cut at 200,000 rows and 1,000 columns. The UI shows a warning when that happens.
+- When a plain-English question is ambiguous (several matching columns, or no match), the answer shows a yellow "Check:" note saying which column it picked. Read the SQL before trusting the number.
 
 - Plain-English questions cover aggregates, top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
 - Scanned PDFs need OCR first. Tables inside PDFs are read as text lines, not as tables.
@@ -60,7 +75,7 @@ The sample data in `sample/sales.csv` is synthetic.
 ## Tests
 
 ```
-python3 test.py        # 14 checks; the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 22 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 ## License
