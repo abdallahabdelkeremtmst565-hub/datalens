@@ -18,3 +18,4 @@ textarea{width:100%;min-height:90px;font-family:ui-monospace,Menlo,monospace}.mu
 svg text{fill:var(--mut);font-size:11px}
 @media(max-width:600px){main{padding:10px}header{padding:10px 12px}.scroll{max-height:340px}}
 .browse{color:var(--acc);cursor:pointer;text-decoration:underline}
+.loc{margin-top:6px}
