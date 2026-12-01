@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.6"
+__version__ = "0.19.8"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -61,14 +61,14 @@ def rows_from_csv(data):
         peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
-    old = csv.field_size_limit(1_000_000)
+    old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
     out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
             if len(r) > MAX_COLS: wide = True; r = r[:MAX_COLS]
-            if width is None: width = min(len(r), MAX_COLS) or 1
+            width = max(width or 1, min(len(r), MAX_COLS))   # running max width: a narrow header cannot bypass the cell cap
             if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
                 if max(map(len, r), default=0) > MAX_CELL_CHARS:
                     clipped = True; r = [c[:MAX_CELL_CHARS] for c in r]
@@ -378,41 +378,8 @@ def convert(filename, data):
     if ext == ".json": return tables_from_json(data)
     raise ValueError("Unsupported file type: " + (ext or "none"))
 
-def num(v):
-    """Parse a typed number. Handles both locales explicitly: 1,234.56 and 1.234,56 both work;
-    a lone comma is a thousands separator only in a full thousands pattern (1,234), else a decimal mark (1,56)."""
-    s = str(v).replace("$", "").strip()
-    if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
-        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")   # 1,234 or 1,234.5 (never 0-padded)
-        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
-        else: s = s.replace(",", "")
-    try: x = float(s)
-    except ValueError: return None
-    return x if math.isfinite(x) else None
-
-def num_eu(v):
-    """num() with every comma read as a decimal mark: used when the column's locale is decimal-comma."""
-    s = str(v).replace("$", "").strip()
-    if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(".") > s.rindex(","): s = s.replace(",", "")   # a US-shaped value stays US
-        else: s = s.replace(".", "").replace(",", ".")   # 0,001 / 1,25 / 1.234,56
-    try: x = float(s)
-    except ValueError: return None
-    return x if math.isfinite(x) else None
-
-def column_decimal_comma(vals):
-    """True when a column reads its commas as decimal marks: a value has both separators with the comma last (1.234,56),
-    or a comma group that cannot be a thousands group (1,25, 1234,56, 0,001: thousands groups are 3 digits and never 0-padded).
-    Ambiguous values like 0,001 follow the column."""
-    for v in vals:
-        s = str(v).strip()
-        if "," not in s: continue
-        if "." in s and s.rindex(",") > s.rindex("."): return True
-        if re.fullmatch(r"[+-]?\d+,\d+", s) and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s): return True
-    return False
+# Number parsing is vendored from the shared numparse module (identical copy in DataLens, ReportKit, DiffSheet).
+from numparse import num, num_eu, column_decimal_comma, clean as _clean, ambiguous_comma, decimal_comma_shape
 
 def looks_like_header(row):
     """A header row is all text. A first row holding numbers is data, even when it comes first
@@ -434,28 +401,22 @@ def _cell(v, t, decimal_comma=False):
     return v
 
 INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
-def _clean(v, decimal_comma=False):
-    """Canonicalize a typed number the same way num() parses it. With decimal_comma=True every comma is a decimal mark."""
-    s = str(v).replace("$", "").strip()
-    if "," not in s: return s   # fast path: nothing to canonicalize
-    if "," in s:
-        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")
-        elif decimal_comma: s = s.replace(".", "").replace(",", ".")
-        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")
-        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")
-        else: s = s.replace(",", "")
-    return s
-def infer_clean(col):
+def infer_clean(col, decimal="auto"):
     """One pass over a column: canonicalize every value and infer INTEGER (exact, 64-bit), REAL (up to 15
     significant digits) or TEXT. Anything a number type would change (leading zeros, more than 15 digits,
-    beyond 64-bit) stays TEXT so the exact digits survive. Returns (cleaned, type, why, decimal_comma);
+    beyond 64-bit, underflow to zero) stays TEXT so the exact digits survive. decimal: "auto" decides the
+    comma reading per column, "comma"/"dot" forces it. Returns (cleaned, type, why, decimal_comma);
     the caller reuses cleaned for the insert instead of parsing twice."""
+    if decimal not in ("auto", "comma", "dot"): raise ValueError(f"unknown decimal mode {decimal!r}")
     dc = False
-    if any(type(v) is str and "," in v for v in col):   # cheap substring scan; commas decide decimal-comma
+    if decimal == "comma": dc = True
+    elif decimal == "dot": dc = False
+    elif any(type(v) is str and "," in v for v in col):   # cheap substring scan; commas decide decimal-comma
         vals = [str(v).strip() for v in col if str(v).strip() != ""]
         if not vals: return [""] * len(col), "TEXT", "", False
         dc = column_decimal_comma(vals)
     cleaned = [""] * len(col); all_int = True; lead0 = False; big = False; all_num = True; sig_over = False; seen = False
+    underflow = False; notnum = False
     for i, v in enumerate(col):
         sv = v if type(v) is str else str(v)
         sv = sv.strip()
@@ -463,7 +424,7 @@ def infer_clean(col):
         seen = True
         c = _clean(sv, dc) if ("," in sv or "$" in sv) else sv   # inline the _clean fast path
         cleaned[i] = c
-        if len(c) > 15 and len(re.sub(r"\D", "", c.lower().split("e")[0]).lstrip("0")) > 15: sig_over = True
+        if len(c) > 15 and len(re.sub(r"\D", "", c.lower().split("e")[0]).lstrip("0")) > 15: sig_over = True   # numparse.sig_digits inlined for the hot loop
         if all_int and INT_RE.match(c):
             # an INT_RE match is always num()-parseable, so skip the float() check; num() still rejects len > 40
             if len(c) > 40: all_num = False
@@ -472,12 +433,13 @@ def infer_clean(col):
             continue
         all_int = False
         if all_num:
-            if len(c) > 40 or "_" in c: all_num = False   # the same guards num() applies
+            if len(c) > 40 or "_" in c: all_num = False; notnum = True   # the same guards num() applies
             else:
                 try: x = float(c)
-                except ValueError: all_num = False
+                except ValueError: all_num = False; notnum = True
                 else:
-                    if not math.isfinite(x): all_num = False
+                    if not math.isfinite(x): all_num = False; notnum = True
+                    elif x == 0.0 and re.search(r"[1-9]", c.lower().split("e")[0]): all_num = False; underflow = True   # num()'s underflow guard: 1e-999 is not 0
     if not seen: return cleaned, "TEXT", "", dc   # an all-blank column stays TEXT, as before
     if all_int:
         if lead0: return cleaned, "TEXT", "leading zeros", dc
@@ -486,12 +448,13 @@ def infer_clean(col):
     if all_num:
         if sig_over: return cleaned, "TEXT", "more digits than a decimal number can hold exactly", dc
         return cleaned, "REAL", "decimal comma" if dc else "", dc
+    if underflow and not notnum: return cleaned, "TEXT", "values smaller than a float can hold (they would read as zero)", dc
     return cleaned, "TEXT", "", dc
 
 def infer_type(vals):
     return infer_clean(vals)[1:3]
 
-def load_table(base, grid):
+def load_table(base, grid, decimal="auto"):
     if len(grid) < 1: raise ValueError("empty table")
     if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")
     wide = len(grid[0]) > MAX_COLS
@@ -503,14 +466,23 @@ def load_table(base, grid):
     extra_cells = sum(1 for r in grid[1:] if len(r) > len(cols))
     body = [r if len(r) == len(cols) else (r + [""] * (len(cols) - len(r)))[:len(cols)] for r in grid[1:]]   # most rows are already full width
     columns = list(zip(*body)) if body else [[] for _ in cols]   # one C-speed transpose instead of a genexpr per column
-    types = []; kept = []; cleaned_cols = []
+    types = []; kept = []; cleaned_cols = []; amb = []
     for i in range(len(cols)):
-        cl, t, why, _dc = infer_clean(columns[i]); types.append(t); cleaned_cols.append(cl)
+        cl, t, why, dc = infer_clean(columns[i], decimal); types.append(t); cleaned_cols.append(cl)
         if why: kept.append((cols[i], why))
+        if t in ("INTEGER", "REAL"):
+            amb_t = sum(1 for v in columns[i] if type(v) is str and "," in v and ambiguous_comma(v))
+            amb_d = sum(1 for v in columns[i] if type(v) is str and "," in v and decimal_comma_shape(v))
+            if dc:
+                if amb_t: amb.append(f'Column {cols[i]}: {amb_t:,} value(s) like "1,234" were read with the comma as a decimal mark (1,234 = 1.234). If they are thousands, reload with the dot locale.')
+            else:
+                if amb_t: amb.append(f'Column {cols[i]}: values like "1,234" are ambiguous; they were read as thousands (1,234 = 1234). If the comma is a decimal mark, reload with the comma locale.')
+                if amb_d: amb.append(f'Column {cols[i]}: values like "1,25" are not valid thousands groups, so the comma was read as a decimal mark (1,25 = 1.25). Check they are right.')
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     for cname, why in kept[:10]:
-        if why == "decimal comma": notes.append(f"Column {cname} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right.")
+        if why == "decimal comma": notes.append(f"Column {cname} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right." + (" (comma locale chosen at upload)" if decimal == "comma" else ""))
         else: notes.append(f'Column {cname} is kept as text to preserve its exact digits ({why}). Sums and averages need a number column.')
+    notes += amb[:max(0, 10 - len(kept))]   # ambiguity warnings share the 10-note budget
     if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
     if extra_cells: notes.append(f"{extra_cells} row(s) had more cells than the header; the extra cells were dropped.")
     with LOCK:
@@ -536,11 +508,11 @@ def load_table(base, grid):
         META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
 
-def ingest(filename, data):
+def ingest(filename, data, decimal="auto"):
     filename = os.path.basename(filename)[:120] or "upload"
     stem = os.path.splitext(filename)[0]; made = []
     for sheet, grid in convert(filename, data).items():
-        made.append(load_table(f"{stem}_{sheet}" if sheet else stem, grid))
+        made.append(load_table(f"{stem}_{sheet}" if sheet else stem, grid, decimal))
     return made
 
 # ---------- read-only SQL (idea: Datasette's read-only SQL console) ----------
@@ -550,38 +522,68 @@ def _auth(action, a, b, db, src):
     return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, 33) else sqlite3.SQLITE_DENY  # 33 = SQLITE_RECURSIVE
 
 class _DSum:
-    """Exact decimal SUM: values add up from their shortest-round-trip text, so 0.1 + 0.2 = 0.3 (money-safe)."""
-    def __init__(self): self.t, self.n = decimal.Decimal(0), 0
+    """Exact decimal SUM: values add up from their shortest-round-trip text, so 0.1 + 0.2 = 0.3 (money-safe).
+    The working precision spans the exponents seen (plus slack), so totals of any size stay exact and
+    print in full digits, never rounded at 28 places, never in E-notation."""
+    def __init__(self): self.t, self.n, self.hi, self.lo = decimal.Decimal(0), 0, 0, 0
     def step(self, v):
-        if v is not None:
-            try:
-                if isinstance(v, int): self.t += v   # ints are exact as-is: no str()/Decimal() round-trip
-                else: self.t += decimal.Decimal(str(v))
-                self.n += 1
-            except decimal.InvalidOperation: pass
+        if v is None: return
+        try:
+            if isinstance(v, int): add, hi, lo = decimal.Decimal(v), len(str(abs(v))) - 1, 0
+            else:
+                add = decimal.Decimal(str(v))
+                if not add.is_finite(): self.t, self.n = self.t + add, self.n + 1; return   # inf/nan propagate to the overflow warning
+                hi, lo = add.adjusted(), add.as_tuple().exponent
+        except decimal.InvalidOperation: return
+        self.hi = max(self.hi, hi); self.lo = min(self.lo, lo)
+        with decimal.localcontext() as ctx:
+            ctx.prec = max(50, self.hi - self.lo + 12)   # a total grows at most 6 digits past the largest input (row cap)
+            self.t += add
+        self.n += 1
     def finalize(self):
         if not self.n: return None
-        f = float(self.t)
-        return f if decimal.Decimal(str(f)) == self.t else str(self.t)   # text when a float would change the shown digits
+        if not self.t.is_finite(): return float(self.t)
+        if self.t == int(self.t):
+            i = int(self.t)
+            return i if abs(i) <= 9223372036854775807 else format(self.t, "f")   # integral totals are exact ints, never 29999999997.0; sqlite binds ints only to 64 bits, so bigger ones go out as exact text
+        s = format(self.t, "f")   # fixed-point, never E-notation
+        f = float(s)
+        return f if decimal.Decimal(str(f)) == self.t else s   # float when it shows the same digits, else the exact text
 
 class _DAvg:
-    """Exact decimal AVG: values average from their shortest-round-trip text, so avg(0.1, 0.2) = 0.15 and huge integers do not round."""
-    def __init__(self): self.t, self.n = decimal.Decimal(0), 0
+    """Exact decimal AVG: values average from their shortest-round-trip text, so avg(0.1, 0.2) = 0.15 and huge
+    integers do not round. Same input-sized precision as DSUM: no 28-digit rounding, no E-notation."""
+    def __init__(self): self.t, self.n, self.hi, self.lo = decimal.Decimal(0), 0, 0, 0
     def step(self, v):
-        if v is not None:
-            try:
-                if isinstance(v, int): self.t += v   # ints are exact as-is: no str()/Decimal() round-trip
-                else: self.t += decimal.Decimal(str(v))
-                self.n += 1
-            except decimal.InvalidOperation: pass
+        if v is None: return
+        try:
+            if isinstance(v, int): add, hi, lo = decimal.Decimal(v), len(str(abs(v))) - 1, 0
+            else:
+                add = decimal.Decimal(str(v))
+                if not add.is_finite(): self.t, self.n = self.t + add, self.n + 1; return   # inf/nan propagate to the overflow warning
+                hi, lo = add.adjusted(), add.as_tuple().exponent
+        except decimal.InvalidOperation: return
+        self.hi = max(self.hi, hi); self.lo = min(self.lo, lo)
+        with decimal.localcontext() as ctx:
+            ctx.prec = max(50, self.hi - self.lo + 12)
+            self.t += add
+        self.n += 1
     def finalize(self):
         if not self.n: return None
-        avg = self.t / self.n
-        f = float(avg)
-        return f if decimal.Decimal(str(f)) == avg else str(avg)   # text when a float would change the shown digits
+        if not self.t.is_finite(): return float(self.t)
+        with decimal.localcontext() as ctx:
+            ctx.prec = max(50, self.hi - self.lo + 12)
+            avg = self.t / self.n   # a non-terminating quotient rounds here, far beyond any float
+        if avg == int(avg):
+            i = int(avg)
+            return i if abs(i) <= 9223372036854775807 else format(avg, "f")   # sqlite binds ints only to 64 bits
+        s = format(avg, "f")   # fixed-point, never E-notation
+        f = float(s)
+        return f if decimal.Decimal(str(f)) == avg else s   # float when it shows the same digits, else the exact text
 
-def run_sql(sql, params=(), limit=None):
-    """Each query gets its own read-only connection with a time limit, so one slow query never blocks others."""
+def run_sql(sql, params=(), limit=None, cell_clip=5000):
+    """Each query gets its own read-only connection with a time limit, so one slow query never blocks others.
+    Every way the output is cut or changed lands in warnings: row cap, cell clip, big ints as text, float overflow."""
     sql = sql.strip().rstrip(";")
     if len(sql) > 20000: raise ValueError("query too long")
     if ";" in sql or not re.match(r"(?is)^\s*(select|with)\b", sql): raise ValueError("Only a single SELECT query is allowed")
@@ -596,11 +598,28 @@ def run_sql(sql, params=(), limit=None):
             cap = limit or MAX_ROWS; rows = cur.fetchmany(cap + 1)
         except sqlite3.OperationalError as e:
             if "interrupted" in str(e): raise ValueError(f"query stopped after {QUERY_SECONDS:g}s limit")
+            if "integer overflow" in str(e): raise ValueError("the whole-number total is too large for SQLite's SUM (it holds 64 bits). Use DSUM(column) for an exact total of any size, or SUM(CAST(column AS REAL)) for an approximate one.")
             raise
     finally: con.close()
     truncated = len(rows) > cap
-    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else (str(v) if isinstance(v, int) and abs(v) > 2 ** 53 else v)) for v in r) for r in rows[:cap]]   # big ints go out as text: JSON/JS would round them
-    return {"columns": cols, "rows": rows, "truncated": truncated}
+    clip = bigint = nonfin = False; out = []
+    for r in rows[:cap]:
+        o = []
+        for v in r:
+            if isinstance(v, bytes): o.append("<blob %d bytes>" % len(v))
+            elif isinstance(v, str):
+                if cell_clip and len(v) > cell_clip: clip = True; v = v[:cell_clip]
+                o.append(v)
+            elif isinstance(v, int) and abs(v) > 2 ** 53: bigint = True; o.append(str(v))   # big ints go out as text: JSON/JS would round them
+            elif isinstance(v, float) and not math.isfinite(v):
+                nonfin = True; o.append("inf" if v > 0 else ("-inf" if v < 0 else "nan"))   # bare Infinity is not valid JSON and would break the page
+            else: o.append(v)
+        out.append(tuple(o))
+    warnings = []
+    if clip: warnings.append(f"Some text cells were shortened to {cell_clip:,} characters.")
+    if bigint: warnings.append("Whole numbers above 2^53 are shown as text so no digit is lost in the page.")
+    if nonfin: warnings.append("A result overflowed what a float can hold (shown as inf). Use DSUM(column) for an exact total.")
+    return {"columns": cols, "rows": out, "truncated": truncated, "warnings": warnings}
 
 # ---------- plain-English questions (idea: Vanna's text-to-SQL, rule-based, no paid LLM) ----------
 def _find(words, cols):
@@ -655,7 +674,7 @@ def _ask(question, table, agg_override=None):
     if wants_time and not date_col: notes.append("No date column to group by month, so this is the overall figure.")
     afn = agg
     if measure and measure["type"] in ("REAL", "INTEGER"):
-        if agg == "SUM" and measure["type"] == "REAL": afn = "DSUM"   # exact decimal sums for money
+        if agg == "SUM": afn = "DSUM"   # exact decimal sums: money-safe and never hit SQLite's 64-bit SUM overflow
         elif agg == "AVG": afn = "DAVG"   # exact decimal averages: no float rounding on big integers
     if agg == "COUNT":
         if wants_time and date_col:
@@ -715,7 +734,7 @@ def to_markdown(table, limit=200):
     return "\n".join(lines), total, len(r["rows"])
 
 def to_csv(table):
-    r = run_sql(f'SELECT * FROM "{table}"', limit=1_000_000); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])
+    r = run_sql(f'SELECT * FROM "{table}"', limit=1_000_000, cell_clip=None); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])   # no cell clip in the export: full values
     for row in r["rows"]: w.writerow(["'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v for v in row])  # block CSV formula injection
     return buf.getvalue()
 
@@ -801,7 +820,9 @@ class H(BaseHTTPRequestHandler):
                 body = self.rfile.read(n)
                 if len(body) != n: return self._send(400, {"error": "incomplete body"})   # cap is enforced on the bytes read, not only the declared length
                 if u.path == "/api/upload":
-                    names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)
+                    dec = self.headers.get("X-Decimal", "auto").lower()
+                    if dec not in ("auto", "dot", "comma"): raise ValueError("X-Decimal must be auto, dot or comma")
+                    names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body, dec)
                     return self._send(200, {"tables": names, "warnings": [f"{n}: {w}" for n in names for w in META[n]["notes"]]})
             finally:
                 if u.path == "/api/upload": self.server._uploads.release()
