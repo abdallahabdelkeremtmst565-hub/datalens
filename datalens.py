@@ -2,7 +2,7 @@
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.9+). See README for upstream credits."""
-import csv, io, json, os, re, sqlite3, subprocess, sys, tempfile, threading, zipfile, hmac, secrets
+import csv, io, json, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,10 +93,8 @@ def tables_from_docx(data):
     return out
 
 def tables_from_pdf(data):
-    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
-        f.write(data); f.flush()
-        try: txt = subprocess.run(["pdftotext", "-layout", f.name, "-"], capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed")
+    try: txt = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed, or the file is not a readable PDF")
     out = {"text": [["page", "line", "text"]]}
     for p, page in enumerate(txt.split("\f"), 1):
         for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1): out["text"].append([str(p), str(n), line.strip()])
@@ -131,6 +129,7 @@ def num(v):
 def load_table(base, grid):
     if len(grid) < 1: raise ValueError("empty table")
     if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")
+    wide = len(grid[0]) > MAX_COLS
     grid = [r[:MAX_COLS] for r in grid]
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
@@ -140,13 +139,16 @@ def load_table(base, grid):
         vals = [r[i] for r in body if str(r[i]).strip() != ""]
         if vals and all(num(v) is not None for v in vals): types.append("REAL")
         else: types.append("TEXT")
-    name = clean_name(base, META.keys()); 
+    notes = []
+    if len(body) > 200000: notes.append(f"Only the first 200,000 of {len(body):,} rows were loaded.")
+    if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
+    name = clean_name(base, META.keys())
     with LOCK:
         DB.execute(f'CREATE TABLE "{name}" (' + ",".join(f'"{c}" {t}' for c, t in zip(cols, types)) + ")")
         DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})',
             [[(num(r[i]) if types[i] == "REAL" and str(r[i]).strip() != "" else (r[i] if str(r[i]).strip() != "" else None)) for i in range(len(cols))] for r in body[:200000]])
         DB.commit()
-    META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)]}
+    META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
 
 def ingest(filename, data):
@@ -191,6 +193,9 @@ def _find(words, cols):
     return best[1] if best else None
 
 def ask(question, table):
+    sql, why, notes = _ask(question, table); return sql, why, notes
+
+def _ask(question, table):
     cols = META[table]["cols"]; q = question.lower().strip("?! .")
     nums = [c for c in cols if c["type"] == "REAL"]; txts = [c for c in cols if c["type"] == "TEXT"]
     words = re.findall(r"[a-z0-9]+", q); t = f'"{table}"'
@@ -202,7 +207,7 @@ def ask(question, table):
     by = re.split(r"\b(?:by|per|for each|each|across)\b", q, maxsplit=1)
     left, right = by[0].split(), (by[1].split() if len(by) > 1 else [])
     if re.search(r"\b(how many|count|number of)\b", q) and not right:
-        return f"SELECT COUNT(*) AS rows FROM {t}", "Counting all rows."
+        return f"SELECT COUNT(*) AS rows FROM {t}", "Counting all rows.", []
     measure = _find(left, nums) or _find(words, nums) or (nums[0] if nums else None)
     dim = _find(right, cols) if right else None
     a, b = _find(left, txts), (_find(right, nums) if right else None)
@@ -210,18 +215,24 @@ def ask(question, table):
     if dim is None and re.search(r"\b(top|bottom|best|worst|highest|lowest)\b", q): dim = _find(left, txts) or (txts[0] if txts else None)
     if dim is None and right == [] and re.search(r"\b(over time|trend|monthly|by month)\b", q):
         dim = next((c for c in cols if "date" in c["name"] or "month" in c["name"]), None)
+    notes = []
+    named = lambda side: _find(side, nums)
+    if measure and not (named(left) or named(words) or (b and b is measure)): notes.append(f'No number column matched your words, so I used "{measure["name"]}".')
+    if measure and len([c for c in nums if _find(words, [c])]) > 1: notes.append(f'More than one number column matched, I picked "{measure["name"]}".')
+    if dim and len([c for c in txts if _find(right or left, [c])]) > 1: notes.append(f'More than one category column matched, I picked "{dim["name"]}".')
+    if re.search(r"\b(average|avg|mean|total|sum|max|min)", q) is None and measure: notes.append("You did not say total or average, so I used SUM.")
     if re.search(r"\b(over time|trend|monthly|per month|by month)\b", q):
         d = next((c for c in cols if "date" in c["name"]), None)
         if d and measure:
             return (f'SELECT substr("{d["name"]}",1,7) AS month, {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY month ORDER BY month',
-                    f"{agg} of {measure['name']} per month.")
+                    f"{agg} of {measure['name']} per month.", notes)
     if measure and dim:
         lim = f" LIMIT {limit}" if m_n or len(cols) > 0 else ""
         return (f'SELECT "{dim["name"]}", {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}{lim}',
-                f"{agg} of {measure['name']} grouped by {dim['name']}.")
+                f"{agg} of {measure['name']} grouped by {dim['name']}.", notes)
     if measure:
-        return f'SELECT {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows."
-    return f"SELECT * FROM {t} LIMIT 20", "I could not match your words to columns, so here are the first rows. Try: top 5 <category> by <number column>."
+        return f'SELECT {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows.", notes
+    return f"SELECT * FROM {t} LIMIT 20", "I could not match your words to columns, so here are the first rows. Try: top 5 <category> by <number column>.", ["No columns matched your question."]
 
 def join_hints():
     """Suggest joins: columns with the same name and type in two different tables."""
@@ -316,12 +327,13 @@ class H(BaseHTTPRequestHandler):
             if n > MAX_UPLOAD: return self._send(413, {"error": "file too large"})
             body = self.rfile.read(n)
             if u.path == "/api/upload":
-                return self._send(200, {"tables": ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)})
+                names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)
+                return self._send(200, {"tables": names, "warnings": [f"{n}: {w}" for n in names for w in META[n]["notes"]]})
             req = json.loads(body or b"{}")
             if u.path == "/api/sql": return self._send(200, run_sql(req.get("sql", "")))
             if u.path == "/api/ask":
                 if req.get("table") not in META: raise ValueError("pick a table first")
-                sql, why = ask(req.get("question", ""), req["table"]); r = run_sql(sql); r.update(sql=sql, explanation=why)
+                sql, why, notes = ask(req.get("question", ""), req["table"]); r = run_sql(sql); r.update(sql=sql, explanation=why, notes=notes)
                 return self._send(200, r)
             self._send(404, {"error": "not found"})
         except Exception as e: self._send(400, {"error": str(e)[:300] or "bad request"})
