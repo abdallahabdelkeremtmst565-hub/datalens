@@ -42,6 +42,10 @@ class TestNum(unittest.TestCase):
         self.assertIsNone(num("1,234,56"))             # group of 2 inside
         self.assertIsNone(num("1.2.3"))
         self.assertIsNone(num("1.234,567,89"))
+        self.assertIsNone(num("1.23.4,56"))            # EU shape with a bad dot group: refuse, never strip blind
+        self.assertIsNone(num("9744,247.6"))           # US shape with a 4-digit first group
+        self.assertIsNone(num_eu("9,74,247.6"))        # num_eu: bad comma groups refused too
+        self.assertIsNone(num_eu("1.23.4,56"))
 
     def test_not_numbers(self):
         for v in ["", "  ", "abc", "12a", "1_000", "0x10", "inf", "-inf", "nan", "1/2", "12%", "--1"]:
@@ -169,6 +173,25 @@ class TestAmbiguity(unittest.TestCase):
         self.assertFalse(decimal_comma_shape("abc"))
 
 
+class TestAsciiParity(unittest.TestCase):
+    """The browser copy's \\d is ASCII-only; Python's matches Unicode digits without re.ASCII.
+    Same bytes must reach the same verdict on both sides (cyber level-5 divergence class)."""
+    def test_unicode_digits_refused(self):
+        for v in ("\u0661\u0662\u0663", "\u0661,\u0662\u0663", "1\u06612", "\uff11\uff12\uff13", "\u0661\u0662\u0663e2", "1e\u0662"):
+            self.assertIsNone(num(v), v); self.assertIsNone(num_eu(v), v)
+        self.assertFalse(column_decimal_comma(["\u0661,\u0662\u0663", "x"]))
+        self.assertFalse(ambiguous_comma("\u0661,\u0662\u0663\u0664"))
+    def test_interior_whitespace_refused(self):
+        for v in (",\t.29", ". 976,2$76", "1 2", "1, 234", "1 ,234", "1. 234,5", "5 e3", "12\t3"):
+            self.assertIsNone(num(v), v); self.assertIsNone(num_eu(v), v)
+    def test_exponent_with_separators_parses(self):
+        self.assertEqual(num("1,234e2"), 123400.0)
+        self.assertEqual(num("1,234.5e3"), 1234500.0)
+        self.assertEqual(num_eu("1.234,56e2"), 123456.0)
+        self.assertEqual(clean("1,234e2"), "1234e2")
+        self.assertEqual(clean("1.234,56e2"), "1234.56e2")
+
+
 class TestCanonicalCopy(unittest.TestCase):
     def test_numparse_is_the_canonical_copy(self):
         # The same numparse.py is vendored into DataLens, ReportKit and DiffSheet. Each repo's CI runs
@@ -176,9 +199,25 @@ class TestCanonicalCopy(unittest.TestCase):
         # copy it to all three tools and update this digest in all three copies of test_numparse.py.
         import hashlib, pathlib
         digest = hashlib.sha256(pathlib.Path(__file__).with_name("numparse.py").read_bytes()).hexdigest()
-        self.assertEqual(digest, "5315fab3ab7b8147cd1857e37936b0527eefa9b85985a292dd6fe875dad0d1a7",
+        self.assertEqual(digest, "6f2298b16501f3886e9c6a9100a8345972801b451f30746bb7e214cc13e0af04",
                          "numparse.py drifted from the canonical copy; update all three tools together")
 
+
+class TestTrimParity(unittest.TestCase):
+    def test_information_separators_are_not_stripped(self):
+        # Python str.strip() strips \x1c-\x1f and \x85; JavaScript trim() keeps them. Every numparse
+        # entry point must follow JS trim exactly, or the DiffSheet browser page disagrees with its CLI.
+        for c in ("\x1c", "\x1d", "\x1e", "\x1f", "\x85"):
+            self.assertIsNone(num(c + "5"), repr(c)); self.assertIsNone(num("5" + c), repr(c))
+            self.assertIsNone(num_eu(c + "5"), repr(c))
+        for c in ("\x0b", "\x0c", "\xa0", "\u2003", "\u3000", "\ufeff", " \t\r\n"):
+            self.assertEqual(num(c + "5" + c), 5.0, repr(c))   # real JS-trim whitespace still parses
+            self.assertEqual(num_eu(c + "5" + c), 5.0, repr(c))
+    def test_trim_applies_before_every_check(self):
+        self.assertFalse(ambiguous_comma("\x1c1,234"))   # \x1c is kept: not the ambiguous shape
+        self.assertTrue(ambiguous_comma("1,234"))
+        parsed, dc = parse_column(["\x1e", "5", "6"])
+        self.assertEqual(parsed, [None, 5.0, 6.0])   # a lone \x1e is not a blank cell (JS would keep it too)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
