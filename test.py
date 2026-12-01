@@ -1,3 +1,4 @@
+import sqlite3
 import os, subprocess
 import io, json, os, subprocess, sys, zipfile, unittest, importlib
 import datalens as d
@@ -662,5 +663,104 @@ class LocaleParseTests(unittest.TestCase):
         r = d.run_sql("SELECT printf('%.6000c', 'x')")
         self.assertEqual(len(r["rows"][0][0]), 5000)
         self.assertTrue(any("shortened" in w for w in r["warnings"]))
+
+
+class CrEndings(unittest.TestCase):
+    """Lone-\r and mixed line endings load like \n (cyber level-5: they hard-failed the csv reader)."""
+    def test_cr_only_and_mixed_csv(self):
+        for blob, want in ((b"a,b\r1,2\r3,4", [(2,), (4,)]), (b"a,b\r\n1,2\r3,4\n5,6", [(2,), (4,), (6,)])):
+            t = d.ingest("s.csv", blob)[0]
+            self.assertEqual(d.run_sql(f"SELECT b FROM {t}")["rows"], want)
+
+
+
+class Pally70c851c(unittest.TestCase):
+    """(a) ragged rows are charged their ACTUAL parsed cells against the 2M cell cap;
+    (b) ambiguous auto locale warns and the explicit locale picks the reading;
+    (c) query results flag cell clipping at 5,000 chars."""
+    def test_ragged_rows_count_actual_cells(self):
+        import io as _io, csv as _csv
+        b = _io.StringIO(); w = _csv.writer(b, lineterminator="\n")
+        w.writerow(["a", "b"])
+        for i in range(100000): w.writerow([i, i])
+        for i in range(3000): w.writerow([str(i)] * 1000)   # wide tail: 3M more cells offered
+        t = d.ingest("ragged.csv", b.getvalue().encode())[0]
+        n = d.run_sql(f"SELECT COUNT(*) FROM {t}")["rows"][0][0]
+        self.assertGreater(n, 100500, "the wide tail must load until the ACTUAL 2M cells are used, not a width estimate")
+        self.assertLessEqual(n, 100000 + 1 + (d.MAX_CELLS - 200002) // 1000 + 1)
+        self.assertTrue(any("Only the first" in x for x in d.META[t]["notes"]))
+    def test_ambiguous_auto_warns_and_explicit_locale_decides(self):
+        t = d.ingest("amb.csv", b"v\n1,234\n2,345\n")[0]
+        self.assertTrue(any("ambiguous" in x for x in d.META[t]["notes"]), d.META[t]["notes"])
+        self.assertEqual(d.run_sql(f"SELECT v FROM {t}")["rows"][0][0], 1234)   # auto reads thousands here
+        t2 = d.ingest("amb2.csv", b"v\n1,234\n2,345\n", decimal="comma")[0]
+        self.assertEqual(d.run_sql(f"SELECT v FROM {t2}")["rows"][0][0], 1.234)
+    def test_cells_clipped_flag_and_warning(self):
+        t = d.ingest("long.csv", b"v\n" + b"x\n" * 6000)[0]
+        r = d.run_sql(f"SELECT group_concat(v, '') FROM {t}")
+        self.assertTrue(r["cells_clipped"])
+        self.assertLessEqual(len(r["rows"][0][0]), 5000)
+        self.assertTrue(any("shortened" in x for x in r["warnings"]))
+
+
+class SafeSumTests(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def _sum(self, vals):
+        c = d._SafeSum()
+        for v in vals: c.step(v)
+        return c.finalize()
+    def test_safesum_mirrors_sqlite_semantics(self):
+        self.assertIsNone(self._sum([])); self.assertIsNone(self._sum([None, None]))   # empty / all-NULL is NULL
+        self.assertEqual(self._sum([1, 2, 3]), 6); assert isinstance(self._sum([1, 2]), int)   # whole numbers stay whole
+        self.assertEqual(self._sum([1, 0.5]), 1.5); self.assertEqual(self._sum(["3", "0.5"]), 3.5)   # float or numeric text makes a float
+        self.assertEqual(self._sum(["abc", 1]), 1.0)   # other text counts as 0.0, as SQLite does
+        with self.assertRaises(sqlite3.OperationalError): self._sum([9223372036854775807, 9223372036854775807])   # 64-bit wall
+        self.assertEqual(self._sum([1e308, 1e308]), float("inf"))   # saturates to inf, never the silent NULL some builds give
+    def test_safesum_text_cast_mirrors_sqlite(self):
+        # Cyber v0.19.10 findings, verified against SQLite 3.37.2 and 3.50.4: SUM('12abc','1') = 13.0,
+        # SUM('nan','inf','5') = 5.0, SUM('10',5) = 15 (integer).
+        r = self._sum(["12abc", "1"]); self.assertEqual(r, 13.0); self.assertIsInstance(r, float)   # longest numeric prefix
+        r = self._sum(["nan", "inf", "5"]); self.assertEqual(r, 5.0)   # no numeric prefix counts 0: never poisons the total
+        r = self._sum(["10", 5]); self.assertEqual(r, 15); self.assertIsInstance(r, int)   # integer-shaped text stays integer
+        self.assertEqual(self._sum(["  42  "]), 42); self.assertIsInstance(self._sum(["  42  "]), int)   # surrounding whitespace ok
+        self.assertEqual(self._sum(["1e2"]), 100.0); self.assertEqual(self._sum(["12."]), 12.0)   # exponent/dot shapes are real
+        self.assertEqual(self._sum(["9999999999999999999999", 1]), 1e22)   # past 64 bits: integer text degrades to real, as SQLite
+        self.assertEqual(self._sum(["\u0661\u0662", "5"]), 5.0)   # Arabic-Indic digits are not numbers to SQLite (re.ASCII)
+    def test_text_sum_matches_on_every_sqlite_build(self):
+        old = d._SUM_OVERFLOW_NULL
+        try:
+            for flag in (False, True):
+                d._SUM_OVERFLOW_NULL = flag
+                t = d.ingest("x.csv", b"a\n12abc\n1\n")[0]   # TEXT column: the cast path
+                self.assertEqual(d.run_sql(f"SELECT SUM(a) FROM {t}")["rows"][0][0], 13.0, flag)
+                t = d.ingest("y.csv", b"a\n10\n5\n")[0]   # NUM column of ints: stays integer
+                self.assertEqual(d.run_sql(f"SELECT SUM(a) FROM {t}")["rows"][0][0], 15, flag)
+        finally: d._SUM_OVERFLOW_NULL = old
+    def test_overflow_is_inf_on_every_sqlite_build(self):
+        # The CI py3.13 runner's SQLite returns NULL for SUM(1e308 + 1e308) where local 3.37/3.50 return
+        # Inf (that was the red run 46763997593). _SUM_OVERFLOW_NULL swaps in _SafeSum, so both build
+        # families produce the same JSON-safe "inf" text plus the overflow warning.
+        old = d._SUM_OVERFLOW_NULL
+        try:
+            for flag in (False, True):
+                d._SUM_OVERFLOW_NULL = flag
+                t = d.ingest("x.csv", b"a\n1e308\n1e308\n")[0]
+                r = d.run_sql(f"SELECT SUM(a) FROM {t}")
+                self.assertEqual(r["rows"][0][0], "inf", flag)
+                self.assertTrue(any("overflowed" in w for w in r["warnings"]), flag)
+                json.dumps(r)
+        finally: d._SUM_OVERFLOW_NULL = old
+    def test_safesum_keeps_integer_overflow_guidance(self):
+        old = d._SUM_OVERFLOW_NULL
+        try:
+            d._SUM_OVERFLOW_NULL = True
+            t = d.ingest("x.csv", b"a\n9223372036854775807\n9223372036854775807\n")[0]
+            with self.assertRaises(ValueError) as cm: d.run_sql(f"SELECT SUM(a) FROM {t}")
+            self.assertIn("DSUM", str(cm.exception))   # the swap must not lose the int64 guidance
+            r = d.run_sql(f"SELECT SUM(a+0.0) FROM {t}")   # ...while a float SUM still answers
+            self.assertEqual(r["rows"][0][0], 1.8446744073709552e19)
+        finally: d._SUM_OVERFLOW_NULL = old
 
 if __name__ == "__main__": unittest.main()
