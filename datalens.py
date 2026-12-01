@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.11"
+__version__ = "0.19.12"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -584,13 +584,20 @@ class _DAvg:
         return f if decimal.Decimal(str(f)) == avg else s   # float when it shows the same digits, else the exact text
 
 def _sum_overflow_returns_null():
-    """Some SQLite builds (e.g. the 3.45-3.49 family) return NULL when SUM overflows a double;
-    3.37 and 3.50+ return +/-Inf. Probe this build once so overflow behavior is deterministic."""
+    """Some SQLite builds (e.g. the 3.45-3.49 family on the CI runners) return NULL when SUM
+    overflows a double; 3.37 and 3.50+ return +/-Inf. Probe several overflow shapes once so the
+    behavior is deterministic; any NULL - or a probe that cannot run at all - means we swap in
+    _SafeSum rather than trust a build we could not characterize."""
+    shapes = (
+        "select sum(x) from (select 1e308 x union all select 1e308)",
+        "select sum(x) from (select -1e308 x union all select -1e308)",
+        "select sum(x) from (select 1.7976931348623157e308 x union all select 1.7976931348623157e308)",
+    )
     try:
         c = sqlite3.connect(":memory:")
-        try: return c.execute("select sum(x) from (select 1e308 x union all select 1e308)").fetchone()[0] is None
+        try: return any(c.execute(q).fetchone()[0] is None for q in shapes)
         finally: c.close()
-    except sqlite3.Error: return False
+    except sqlite3.Error: return True   # uncharacterizable build: the deterministic path is safer
 
 _SUM_OVERFLOW_NULL = _sum_overflow_returns_null()
 
