@@ -295,12 +295,18 @@ class HTTPTests(unittest.TestCase):
         st, body = self.req("POST", "/api/ask", json.dumps({"table": "nope", "question": "how many rows"}), a)
         self.assertEqual(st, 400); self.assertIn('No table named "nope"', json.loads(body)["error"])
     def test_arabic_table_name_routes(self):
-        import urllib.parse
+        import urllib.parse, http.client
         a = {"Authorization": "Bearer tok123"}
         st, body = self.req("POST", "/api/upload", "البند,المبلغ\nقهوة,15\n".encode(), {**a, "X-Filename": urllib.parse.quote("مبيعات.csv")})
         self.assertEqual(st, 200); enc = urllib.parse.quote(json.loads(body)["tables"][0])
-        for path in (f"/api/table/{enc}", f"/api/profile/{enc}", f"/api/md/{enc}", f"/export/{enc}.csv", f"/export/{enc}.md"):
+        for path in (f"/api/table/{enc}", f"/api/profile/{enc}", f"/api/md/{enc}"):
             self.assertEqual(self.req("GET", path, headers=a)[0], 200, path)   # percent-encoded non-ASCII names must resolve
+        for path in (f"/export/{enc}.csv", f"/export/{enc}.md"):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5); c.request("GET", path, headers=a); r = c.getresponse(); r.read()
+            cd = r.getheader("Content-Disposition") or ""
+            self.assertEqual(r.status, 200, path)
+            self.assertIn('filename="export.', cd)   # ASCII fallback for older clients
+            self.assertIn("filename*=UTF-8''" + enc, cd)   # real name survives as RFC 5987
     def test_upload_size_limit(self):
         old = d.MAX_UPLOAD; d.MAX_UPLOAD = 10
         try: self.assertEqual(self.req("POST", "/api/upload", b"a,b\n" + b"1,2\n" * 20, {"Authorization": "Bearer tok123", "X-Filename": "big.csv"})[0], 413)
