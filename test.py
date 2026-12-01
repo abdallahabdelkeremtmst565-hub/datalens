@@ -17,7 +17,8 @@ def make_xlsx():
 
 class T(unittest.TestCase):
     def setUp(self):
-        d.META.clear(); d.DB.close(); d.DB = d.sqlite3.connect(":memory:", check_same_thread=False)
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
     def test_csv_types_and_names(self):
         t = d.ingest("My Data.csv", b"Region Name,Amount $\nA,1\nB,2\nA,3\n")[0]
         self.assertEqual(t, "my_data"); self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["region_name", "amount"])
@@ -46,6 +47,36 @@ class T(unittest.TestCase):
     def test_xml_entities_rejected(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>'); z.close()
         with self.assertRaises(ValueError): d.ingest("x.docx", b.getvalue())
+    def test_slow_query_stops_and_others_work(self):
+        import threading, time
+        d.ingest("s.csv", b"a\n1\n"); d.QUERY_SECONDS = 1
+        slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
+        res = {}
+        th = threading.Thread(target=lambda: res.update(e=self._err(slow))); th.start(); time.sleep(0.2)
+        t0 = time.time(); self.assertEqual(d.run_sql("select count(*) from s")["rows"][0][0], 1); self.assertLess(time.time() - t0, 0.5)
+        th.join(); self.assertIn("limit", res["e"]); d.QUERY_SECONDS = 3
+    def _err(self, q):
+        try: d.run_sql(q)
+        except ValueError as e: return str(e)
+    def test_blob_bomb_functions_denied(self):
+        d.ingest("s.csv", b"a\n1\n")
+        for q in ["select zeroblob(1000000000)", "select randomblob(1000000000)"]:
+            with self.assertRaises(Exception): d.run_sql(q)
+    def test_xlsx_far_column_rejected(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w")
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="ZZZZ1"><v>1</v></c></row></sheetData></worksheet>')
+        z.close()
+        with self.assertRaises(ValueError): d.ingest("x.xlsx", b.getvalue())
+    def test_join_hints(self):
+        d.ingest("a.csv", b"region,x\nN,1\n"); d.ingest("b.csv", b"region,y\nN,2\n")
+        j = d.join_hints(); self.assertEqual(len(j), 1); self.assertEqual(d.run_sql(j[0]["sql"])["rows"][0][-1], 2.0)
+    def test_utf16_dtd_rejected(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>'.encode("utf-16")); z.close()
+        with self.assertRaises(ValueError): d.ingest("x.docx", b.getvalue())
+    def test_deep_json(self):
+        with self.assertRaises(ValueError): d.ingest("x.json", b"[" * 100000)
     def test_bad_inputs(self):
         for name, data in [("x.exe", b"MZ"), ("x.xlsx", b"notzip"), ("x.json", b"{}"), ("x.csv", b"")]:
             with self.assertRaises(Exception, msg=name): d.ingest(name, data)
