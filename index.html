@@ -3,7 +3,7 @@
 <header><h1>Data<b>Lens</b></h1><span class="mut">files in, answers out</span><span class="sp"></span>
 <select id="tsel" aria-label="table"></select><button id="theme" title="Toggle light/dark">Theme</button></header>
 <main>
-<div class="drop" id="drop">Drop CSV, Excel (.xlsx), Word (.docx), PDF or JSON files here, or <label class="browse"><input id="file" name="file" aria-label="choose files" type="file" multiple hidden>browse</label><div class="mut" id="msg">Files stay in memory on this machine only.</div></div>
+<div class="drop" id="drop">Drop CSV, Excel (.xlsx), Word (.docx), PDF or JSON files here, or <label class="browse"><input id="file" name="file" aria-label="choose files" type="file" multiple hidden>browse</label><div class="mut" id="msg">Files stay in memory on this machine only.</div><div class="mut loc">Decimal mark: <select id="dec" aria-label="decimal mark"><option value="auto">auto (decided per column)</option><option value="dot">dot: 1,234.56</option><option value="comma">comma: 1.234,56</option></select> applies to files dropped after changing it</div></div>
 <div class="tabs" id="tabs"></div>
 <div class="card" id="view"></div>
 </main>
