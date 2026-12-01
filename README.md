@@ -12,7 +12,9 @@ Most people with a spreadsheet and a question do not want to set up a database, 
 - **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
 - **Ask in English** (Vanna idea): "top 5 product by total revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. If you do not say total, average or count, it asks which you mean instead of guessing (one click). Rule-based, so it is free, instant and private. It is not an LLM and says so.
 
-Extras: **Joins** (suggests joins between files that share a column), bar/line chart switch, saved questions (kept in your browser only), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
+Extras: **Joins** (suggests joins between files that share a column; generated placeholder columns like col_1 are never treated as join keys), bar/line chart switch, saved questions (kept in your browser only), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
+
+Headers in any alphabet are kept as written (Arabic, accented Latin, CJK...). If the first row looks like data rather than column names (a summary tab such as `Total,5000`), it is kept as data and the columns are named col_1, col_2, ... with a note saying so.
 
 ## Run
 
@@ -97,7 +99,7 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 ## Tests
 
 ```
-python3 test.py        # 45 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 52 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
