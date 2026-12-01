@@ -21,7 +21,7 @@ def ev(r):
     if m == "Audits.issueAdded": problems.append("ISSUE " + json.dumps(r["params"]["issue"]["details"])[:260])
 def js(expr):
     r = send("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True}); 
-    if "exceptionDetails" in r: problems.append("EVALEXC " + json.dumps(r["exceptionDetails"])[:300])
+    if "exceptionDetails" in r: problems.append("EVALEXC " + json.dumps(r["exceptionDetails"])[:900])
     return r.get("result", {}).get("value")
 def pump(sec=0.8):
     end = time.time() + sec
@@ -71,6 +71,12 @@ check("joins tab renders", js("document.querySelector('#view p')!=null"))
 # drag and drop handler
 js("""(async()=>{const f=new File(['a\\n1\\n'],'dropped.csv');const dt=new DataTransfer();dt.items.add(f);document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}))})()"""); time.sleep(1.2); pump()
 check("drop adds table", js("[...document.querySelector('#tsel').options].map(o=>o.value).includes('dropped')"))
+# Arabic filename + headers through the real upload flow (percent-encoded routes)
+js("""(async()=>{const f=new File(['البند,المبلغ\\nقهوة,15\\n'],'مبيعات.csv',{type:'text/csv'});const dt=new DataTransfer();dt.items.add(f);const i=document.querySelector('#file');i.files=dt.files;i.dispatchEvent(new Event('change'))})()"""); time.sleep(1.2); pump()
+check("arabic upload adds table", js("[...document.querySelector('#tsel').options].map(o=>o.value).includes('مبيعات')"))
+js("[...document.querySelectorAll('#tabs button')].find(b=>b.textContent=='Data').click()"); time.sleep(.8); pump()
+check("arabic table loads via encoded route", js("document.querySelectorAll('#view tbody tr').length") == 1)
+check("arabic header cell is dir=auto", js("document.querySelector('#view th')?.getAttribute('dir')") == "auto")
 check("no inline style attributes blocked (no CSP issues)", not [p for p in problems if "Content Security" in p or "EXC" in p or "csp" in p.lower() or "ContentSecurity" in p])
 print("problems:", problems or "none")
 proc.terminate(); srv.terminate(); sys.exit(1 if FAILED else 0)
