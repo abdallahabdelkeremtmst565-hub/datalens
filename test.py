@@ -577,4 +577,23 @@ class UploadLimitTests(HTTPTests):
         s.close()
         self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # the server survived
 
+class LocaleParseTests(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def test_locale_auto_thousands(self):
+        t = d.ingest("n.csv", b"n\n1,234\n2,345\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "INTEGER")
+        self.assertEqual(d.run_sql(f"SELECT n FROM {t} ORDER BY rowid")["rows"], [(1234,), (2345,)])
+        self.assertFalse(any("decimal comma" in x for x in d.META[t]["notes"]))   # clean thousands groups: no warning needed
+    def test_locale_auto_decimal_comma(self):
+        t = d.ingest("n.csv", b"n\n1,25\n2,50\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "REAL")
+        self.assertEqual(d.run_sql(f"SELECT n FROM {t} ORDER BY rowid")["rows"], [(1.25,), (2.5,)])
+        self.assertTrue(any("decimal comma" in x for x in d.META[t]["notes"]))
+    def test_locale_ambiguous_value_follows_the_column(self):
+        t = d.ingest("n.csv", b"n\n1,25\n0,001\n")[0]
+        self.assertEqual(d.run_sql(f"SELECT n FROM {t} ORDER BY rowid")["rows"], [(1.25,), (0.001,)])   # 0,001 is decimal because its sibling 1,25 can only be decimal
+        t = d.ingest("m.csv", b"m\n1,234\n0,001\n")[0]
+        self.assertEqual(d.run_sql(f"SELECT m FROM {t} ORDER BY rowid")["rows"], [(1.234,), (0.001,)])   # and 1,234 turns decimal too: the column has one locale
 if __name__ == "__main__": unittest.main()
