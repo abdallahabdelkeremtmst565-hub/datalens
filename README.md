@@ -10,7 +10,7 @@ Most people with a spreadsheet and a question do not want to set up a database, 
 
 - **File to table** (markitdown idea): `.csv .tsv .xlsx .docx .pdf .json` all become SQLite tables. Word tables become tables, Word and PDF text becomes a `text` table, every Excel sheet becomes its own table.
 - **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
-- **Ask in English** (Vanna idea): "top 5 product by revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. Rule-based, so it is free, instant and private. It is not an LLM and says so.
+- **Ask in English** (Vanna idea): "top 5 product by total revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. If you do not say total, average or count, it asks which you mean instead of guessing (one click). Rule-based, so it is free, instant and private. It is not an LLM and says so.
 
 Extras: **Joins** (suggests joins between files that share a column), bar/line chart switch, saved questions (kept in your browser only), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
 
@@ -40,7 +40,7 @@ python3 datalens.py sample/sales.csv        # Python 3.9+, no dependencies
 |---|---|---|
 | ![](docs/04-dark-profile.svg) | ![](docs/05-mobile-ask.svg) | ![](docs/06-mobile-dark-data.svg) |
 
-Ambiguous questions get a "Check:" note:
+If you do not say total, average or count, it asks first:
 
 ![](docs/07-ask-check-note.svg)
 
@@ -60,9 +60,26 @@ The sample data in `sample/sales.csv` is synthetic.
 - Host header allow-list (DNS rebinding) and same-origin check on POST; client socket timeout; limits on columns (1000), sheets (50), tables (100).
 - Data lives in memory only and is gone when the server stops.
 
+## Numbers are kept exact
+
+Whole numbers are stored as 64-bit integers, so `9007199254740993` stays `9007199254740993` (results send numbers above 2^53 to the browser as text, because JavaScript would round them). Decimals use floating point only when they fit in 15 significant digits. Anything a number type would change (IDs with leading zeros like `00123`, numbers beyond 64 bits, decimals with more than 15 digits) is kept as **text**, and the upload warning names the column. Text columns cannot be summed, so cast in SQL if you really want that.
+
 ## Using it beyond your own machine
 
-The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to another address, a token is required, but the token and your data cross the network unencrypted. Put it behind an HTTPS reverse proxy (Caddy, nginx) or an SSH tunnel, and set `ALLOWED_HOSTS` to the hostname you use.
+The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to another address, a token is required and a warning is printed at start-up, but the token and your data cross the network unencrypted. Pick one of these:
+
+1. **SSH tunnel (simplest, one person):** keep DataLens on `127.0.0.1` on the server and run `ssh -L 8765:127.0.0.1:8765 you@server` on your laptop. Open `http://127.0.0.1:8765`.
+2. **HTTPS reverse proxy:** keep DataLens on `127.0.0.1`, let the proxy terminate TLS and add rate limiting. Caddy example:
+   ```
+   data.example.com {
+       rate_limit {remote_host} 60r/m   # needs the caddy-ratelimit plugin; nginx: limit_req
+       reverse_proxy 127.0.0.1:8765
+   }
+   ```
+   Then start DataLens with `TOKEN=... ALLOWED_HOSTS=data.example.com COOKIE_SECURE=1 python3 datalens.py`. `COOKIE_SECURE=1` marks the login cookie HTTPS-only.
+3. Do not bind `HOST=0.0.0.0` on the open internet without a proxy.
+
+Per-user isolation is **not supported**: one process holds one dataset behind one token. If two people need separate data, run two instances on two ports with two tokens.
 
 ### Remote instances: what is not there
 
@@ -73,13 +90,14 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 - Files are cut at 200,000 rows, 2,000,000 cells and 1,000 columns, cells at 5,000 characters, and inputs over 50 MB are refused. Every cut shows a yellow warning (nothing is cut silently).
 - When a plain-English question is ambiguous (several matching columns, or no match), the answer shows a yellow "Check:" note saying which column it picked. Read the SQL before trusting the number.
 
+- The Markdown view shows 200 rows and says so when it cuts; the Markdown and CSV downloads are the full table.
 - Plain-English questions cover aggregates, grouped counts ("count by region"), top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
 - Scanned PDFs need OCR first. Tables inside PDFs are read as text lines, not as tables.
 
 ## Tests
 
 ```
-python3 test.py        # 37 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 45 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
