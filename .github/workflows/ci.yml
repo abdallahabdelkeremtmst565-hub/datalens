@@ -17,3 +17,14 @@ jobs:
           pip install openpyxl
       - name: Run all tests (large input, spreadsheet, PDF, HTTP, hostile input)
         run: python -m unittest -v test
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install websocket-client (drives headless Chrome)
+        run: pip install websocket-client
+      - name: UI in real headless Chrome under the strict CSP
+        run: python e2e_browser.py
