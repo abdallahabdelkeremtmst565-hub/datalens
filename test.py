@@ -229,6 +229,20 @@ class T(unittest.TestCase):
         t = d.ingest("m.csv", b"amount\n0.1\n0.2\n")[0]
         sql, _, _n = d.ask("average amount", t)
         self.assertIn("DAVG", sql); self.assertEqual(d.run_sql(sql)["rows"][0][0], 0.15)
+    def test_dsum_total_beyond_28_digits_stays_exact(self):
+        t = d.ingest("x.csv", b"a\n123456789012345678901234567890\n123456789012345678901234567890\n")[0]   # TEXT column: beyond 64 bits
+        r = d.run_sql(f'select DSUM("a") from {t}')
+        self.assertEqual(r["rows"][0][0], "246913578024691357802469135780")   # was 2.469135780246913578024691358E+29: rounded at 28 digits, E-notation
+        r = d.run_sql(f'select DAVG("a") from {t}')
+        self.assertEqual(r["rows"][0][0], "123456789012345678901234567890")
+    def test_dsum_integral_total_is_an_int(self):
+        t = d.ingest("x.csv", b"a\n9999999999\n9999999999\n9999999999\n")[0]
+        self.assertEqual(d.run_sql(f'select DSUM("a") from {t}')["rows"][0][0], 29999999997)   # exact int, not 29999999997.0
+    def test_dsum_huge_plus_tiny_keeps_both_ends(self):
+        t = d.ingest("x.csv", b"a\n1e308\n0.5\n")[0]
+        out = d.run_sql(f'select DSUM("a") from {t}')["rows"][0][0]
+        self.assertTrue(str(out).endswith(".5"), out)   # the 0.5 survives: precision spans the full exponent range
+        self.assertNotIn("E", str(out))   # never E-notation
     def test_cli_skips_oversize_before_reading(self):
         import sys, os, tempfile, io as _io, contextlib, resource
         f = tempfile.NamedTemporaryFile(suffix=".csv", delete=False); f.write(b"a\n" + b"1\n" * 100); f.close()
@@ -596,4 +610,57 @@ class LocaleParseTests(unittest.TestCase):
         self.assertEqual(d.run_sql(f"SELECT n FROM {t} ORDER BY rowid")["rows"], [(1.25,), (0.001,)])   # 0,001 is decimal because its sibling 1,25 can only be decimal
         t = d.ingest("m.csv", b"m\n1,234\n0,001\n")[0]
         self.assertEqual(d.run_sql(f"SELECT m FROM {t} ORDER BY rowid")["rows"], [(1.234,), (0.001,)])   # and 1,234 turns decimal too: the column has one locale
+    def test_ragged_rows_count_real_cells(self):
+        # a narrow header must not let wide rows bypass the cell budget (running max width)
+        wide_row = ",".join(["x"] * 500)
+        g = d.rows_from_csv(("a\n" + (wide_row + "\n") * 5000).encode())
+        self.assertLessEqual(len(g), d.MAX_CELLS // 500 + 2)
+        self.assertIn("Only the first", g.note)
+    def test_huge_field_is_clipped_not_an_error(self):
+        g = d.rows_from_csv(b"a,b\n" + b"x" * 2_000_000 + b",1\n")   # was: csv.Error "field larger than field limit"
+        self.assertEqual(len(g[1][0]), d.MAX_CELL_CHARS)
+        self.assertIn("shortened", g.note)
+    def test_locale_forced_comma(self):
+        t = d.ingest("x.csv", b"v\n1,234\n2,345\n", "comma")[0]
+        self.assertEqual(d.run_sql(f"SELECT v FROM {t} ORDER BY rowid")["rows"], [(1.234,), (2.345,)])
+        self.assertTrue(any("comma locale chosen at upload" in n for n in d.META[t]["notes"]))
+        self.assertTrue(any("decimal mark" in n and "1,234" in n for n in d.META[t]["notes"]))
+    def test_locale_forced_dot_and_ambiguity_note(self):
+        t = d.ingest("x.csv", b"v\n1,234\n2,345\n", "dot")[0]
+        self.assertEqual(d.run_sql(f"SELECT v FROM {t} ORDER BY rowid")["rows"], [(1234,), (2345,)])
+        self.assertTrue(any("read as thousands" in n for n in d.META[t]["notes"]))
+    def test_auto_ambiguity_notes(self):
+        t = d.ingest("x.csv", b"v\n1,234\n2,345\n")[0]   # auto decides dot: all groups are 3 digits
+        self.assertEqual(d.run_sql(f"SELECT v FROM {t} ORDER BY rowid")["rows"], [(1234,), (2345,)])
+        self.assertTrue(any("read as thousands" in n for n in d.META[t]["notes"]))
+        t = d.ingest("y.csv", b"v\n1,25\n2,75\n", "dot")[0]   # forced dot: a decimal-comma shape is called out
+        self.assertTrue(any("not valid thousands groups" in n for n in d.META[t]["notes"]))
+    def test_malformed_separators_become_text_not_a_number(self):
+        t = d.ingest("x.csv", b'v\n"1,2,3"\n"4,5,6"\n')[0]   # quoted: one field with two commas
+        self.assertEqual(d.META[t]["cols"][0]["type"], "TEXT")   # never strip-and-fabricate 123
+    def test_underflow_column_stays_text(self):
+        t = d.ingest("x.csv", b"v\n1e-400\n2e-500\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "TEXT")
+        self.assertTrue(any("would read as zero" in n for n in d.META[t]["notes"]))
+    def test_sum_overflow_guides_to_dsum(self):
+        t = d.ingest("x.csv", b"a\n9223372036854775807\n9223372036854775807\n")[0]
+        with self.assertRaises(ValueError) as cm: d.run_sql(f"SELECT SUM(a) FROM {t}")
+        self.assertIn("DSUM", str(cm.exception))
+        sql, _, _n = d.ask("total a", t); self.assertIn("DSUM", sql)   # ask never overflows
+        self.assertEqual(d.run_sql(sql)["rows"][0][0], "18446744073709551614")
+    def test_float_overflow_warns_as_inf_text(self):
+        t = d.ingest("x.csv", b"a\n1e308\n1e308\n")[0]
+        r = d.run_sql(f"SELECT SUM(a) FROM {t}")
+        self.assertEqual(r["rows"][0][0], "inf")   # bare Infinity is not valid JSON and would break the page
+        self.assertTrue(any("overflowed" in w for w in r["warnings"]))
+        json.dumps(r)
+    def test_query_cell_clip_and_bigint_warnings(self):
+        t = d.ingest("x.csv", b"a\n9007199254740993\n")[0]
+        r = d.run_sql(f"SELECT a FROM {t}")
+        self.assertEqual(r["rows"][0][0], "9007199254740993")
+        self.assertTrue(any("2^53" in w for w in r["warnings"]))
+        r = d.run_sql("SELECT printf('%.6000c', 'x')")
+        self.assertEqual(len(r["rows"][0][0]), 5000)
+        self.assertTrue(any("shortened" in w for w in r["warnings"]))
+
 if __name__ == "__main__": unittest.main()
