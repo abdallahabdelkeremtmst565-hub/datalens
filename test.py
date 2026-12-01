@@ -25,9 +25,9 @@ class T(unittest.TestCase):
         self.assertEqual(d.META[t]["cols"][1]["type"], "REAL")
     def test_ask_group(self):
         t = d.ingest("s.csv", b"region,amount\nA,1\nB,5\nA,3\n")[0]
-        sql, _ = d.ask("total amount by region", t); self.assertEqual(d.run_sql(sql)["rows"][0], ("B", 5.0) if False else d.run_sql(sql)["rows"][0])
+        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(d.run_sql(sql)["rows"][0], ("B", 5.0) if False else d.run_sql(sql)["rows"][0])
         self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 4.0, "B": 5.0})
-        sql, _ = d.ask("top 1 region by amount", t); self.assertEqual(d.run_sql(sql)["rows"], [("B", 5.0)])
+        sql, _, _n = d.ask("top 1 region by amount", t); self.assertEqual(d.run_sql(sql)["rows"], [("B", 5.0)])
     def test_docx(self):
         names = d.ingest("r.docx", make_docx()); self.assertIn("r_table_1", names)
         self.assertEqual(d.run_sql('SELECT SUM(qty) FROM r_table_1')["rows"][0][0], 8.0)
@@ -77,10 +77,61 @@ class T(unittest.TestCase):
         with self.assertRaises(ValueError): d.ingest("x.docx", b.getvalue())
     def test_deep_json(self):
         with self.assertRaises(ValueError): d.ingest("x.json", b"[" * 100000)
+    def test_truncation_warning(self):
+        t = d.ingest("big.csv", b"a\n" + b"1\n" * 200005)[0]
+        self.assertTrue(d.META[t]["notes"]); self.assertEqual(d.run_sql(f"select count(*) from {t}")["rows"][0][0], 200000)
+    def test_ambiguity_notes(self):
+        t = d.ingest("m.csv", b"region,sales,cost\nA,1,2\nB,3,4\n")[0]
+        _, _, notes = d.ask("top 2 region by margin", t); self.assertTrue(any("No number column" in n for n in notes))
     def test_bad_inputs(self):
         for name, data in [("x.exe", b"MZ"), ("x.xlsx", b"notzip"), ("x.json", b"{}"), ("x.csv", b"")]:
             with self.assertRaises(Exception, msg=name): d.ingest(name, data)
     def test_zip_bomb_guard(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); z.writestr("xl/workbook.xml", "0" * (101 * 1024 * 1024)); z.close()
         with self.assertRaises(Exception): d.ingest("x.xlsx", b.getvalue())
+class HTTPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import threading, http.client
+        d.TOKEN = "tok123"; cls.srv = d.Srv(("127.0.0.1", 0), d.H); cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        d.META.clear(); d.ingest("s.csv", b"region,amount\nA,1\nB,2\n")
+    @classmethod
+    def tearDownClass(cls): cls.srv.shutdown(); d.TOKEN = ""
+    def req(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5); c.request(method, path, body, headers or {}); r = c.getresponse(); return r.status, r.read()
+    def test_needs_token(self):
+        self.assertEqual(self.req("GET", "/api/tables")[0], 401)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer nope"})[0], 401)
+    def test_host_and_origin(self):
+        a = {"Authorization": "Bearer tok123"}
+        self.assertEqual(self.req("GET", "/api/tables", headers={**a, "Host": "evil.example"})[0], 403)
+        self.assertEqual(self.req("POST", "/api/sql", '{"sql":"select 1"}', {**a, "Origin": "http://evil.example"})[0], 403)
+    def test_hostile_requests(self):
+        a = {"Authorization": "Bearer tok123"}
+        self.assertEqual(self.req("POST", "/api/sql", "not json", a)[0], 400)
+        self.assertEqual(self.req("POST", "/api/sql", '{"sql":"drop table s"}', a)[0], 400)
+        self.assertEqual(self.req("POST", "/api/upload", b"x", {**a, "X-Filename": "a.exe"})[0], 400)
+        st, body = self.req("POST", "/api/upload", b"x\n1\n", {**a, "X-Filename": "../../etc/passwd.csv"})
+        self.assertEqual(st, 200); self.assertEqual(json.loads(body)["tables"], ["passwd"])   # path parts are dropped, nothing touches the disk
+        self.assertEqual(self.req("GET", "/api/table/nope", headers=a)[0], 404)
+        self.assertEqual(self.req("GET", "/api/table/s?limit=abc", headers=a)[0], 400)
+        self.assertEqual(self.req("POST", "/api/sql", '{"sql":"select 1"}', {**a, "Content-Length": "-5"})[0], 400)
+    def test_upload_size_limit(self):
+        old = d.MAX_UPLOAD; d.MAX_UPLOAD = 10
+        try: self.assertEqual(self.req("POST", "/api/upload", b"a,b\n" + b"1,2\n" * 20, {"Authorization": "Bearer tok123", "X-Filename": "big.csv"})[0], 413)
+        finally: d.MAX_UPLOAD = old
+    def test_security_headers_and_no_store(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5); c.request("GET", "/api/tables", headers={"Authorization": "Bearer tok123"}); r = c.getresponse(); r.read()
+        for h in ("Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options"): self.assertTrue(r.getheader(h))
+        self.assertEqual(r.getheader("Cache-Control"), "no-store")
+    def test_stalled_client_is_dropped(self):
+        import socket, time
+        self.assertEqual(d.H.timeout, 15)
+        s = socket.create_connection(("127.0.0.1", self.port)); s.send(b"POST /api/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n")
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)  # other clients still served
+        s.close()
 if __name__ == "__main__": unittest.main()
