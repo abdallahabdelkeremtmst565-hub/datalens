@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.5"
+__version__ = "0.19.6"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -67,11 +67,12 @@ def rows_from_csv(data):
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
-            if len(r) > MAX_COLS: wide = True
+            if len(r) > MAX_COLS: wide = True; r = r[:MAX_COLS]
             if width is None: width = min(len(r), MAX_COLS) or 1
             if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
-                if any(len(c) > MAX_CELL_CHARS for c in r[:MAX_COLS]): clipped = True
-                out.append([c[:MAX_CELL_CHARS] for c in r[:MAX_COLS]])
+                if max(map(len, r), default=0) > MAX_CELL_CHARS:
+                    clipped = True; r = [c[:MAX_CELL_CHARS] for c in r]
+                out.append(r)
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
     nn = []
@@ -436,6 +437,7 @@ INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
 def _clean(v, decimal_comma=False):
     """Canonicalize a typed number the same way num() parses it. With decimal_comma=True every comma is a decimal mark."""
     s = str(v).replace("$", "").strip()
+    if "," not in s: return s   # fast path: nothing to canonicalize
     if "," in s:
         if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")
         elif decimal_comma: s = s.replace(".", "").replace(",", ".")
@@ -443,22 +445,51 @@ def _clean(v, decimal_comma=False):
         elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")
         else: s = s.replace(",", "")
     return s
+def infer_clean(col):
+    """One pass over a column: canonicalize every value and infer INTEGER (exact, 64-bit), REAL (up to 15
+    significant digits) or TEXT. Anything a number type would change (leading zeros, more than 15 digits,
+    beyond 64-bit) stays TEXT so the exact digits survive. Returns (cleaned, type, why, decimal_comma);
+    the caller reuses cleaned for the insert instead of parsing twice."""
+    dc = False
+    if any(type(v) is str and "," in v for v in col):   # cheap substring scan; commas decide decimal-comma
+        vals = [str(v).strip() for v in col if str(v).strip() != ""]
+        if not vals: return [""] * len(col), "TEXT", "", False
+        dc = column_decimal_comma(vals)
+    cleaned = [""] * len(col); all_int = True; lead0 = False; big = False; all_num = True; sig_over = False; seen = False
+    for i, v in enumerate(col):
+        sv = v if type(v) is str else str(v)
+        sv = sv.strip()
+        if not sv: continue   # cleaned[i] stays ""
+        seen = True
+        c = _clean(sv, dc) if ("," in sv or "$" in sv) else sv   # inline the _clean fast path
+        cleaned[i] = c
+        if len(c) > 15 and len(re.sub(r"\D", "", c.lower().split("e")[0]).lstrip("0")) > 15: sig_over = True
+        if all_int and INT_RE.match(c):
+            # an INT_RE match is always num()-parseable, so skip the float() check; num() still rejects len > 40
+            if len(c) > 40: all_num = False
+            if LEAD0_RE.match(c): lead0 = True
+            elif len(c) >= 19 and (len(c.lstrip("+-").lstrip("0")) > 19 or abs(int(c)) > 9223372036854775807): big = True
+            continue
+        all_int = False
+        if all_num:
+            if len(c) > 40 or "_" in c: all_num = False   # the same guards num() applies
+            else:
+                try: x = float(c)
+                except ValueError: all_num = False
+                else:
+                    if not math.isfinite(x): all_num = False
+    if not seen: return cleaned, "TEXT", "", dc   # an all-blank column stays TEXT, as before
+    if all_int:
+        if lead0: return cleaned, "TEXT", "leading zeros", dc
+        if big: return cleaned, "TEXT", "numbers larger than 64 bits", dc
+        return cleaned, "INTEGER", "", dc
+    if all_num:
+        if sig_over: return cleaned, "TEXT", "more digits than a decimal number can hold exactly", dc
+        return cleaned, "REAL", "decimal comma" if dc else "", dc
+    return cleaned, "TEXT", "", dc
+
 def infer_type(vals):
-    """INTEGER (exact, 64-bit), REAL (up to 15 significant digits) or TEXT. Anything that a number type
-    would change (leading zeros, more than 15 digits, beyond 64-bit) stays TEXT so the exact digits survive."""
-    if not vals: return "TEXT", ""
-    dc = column_decimal_comma(vals)
-    c = [_clean(v, dc) for v in vals]
-    if all(INT_RE.match(x) for x in c):
-        if any(LEAD0_RE.match(x) for x in c): return "TEXT", "leading zeros"
-        if any(len(x.lstrip("+-").lstrip("0")) > 19 for x in c): return "TEXT", "numbers larger than 64 bits"   # int() would overflow the digit cap
-        if all(abs(int(x)) <= 9223372036854775807 for x in c): return "INTEGER", ""
-        return "TEXT", "numbers larger than 64 bits"
-    if all((num_eu if dc else num)(v) is not None for v in vals):
-        if any(len(re.sub(r"\D", "", x.lower().split("e")[0]).lstrip("0")) > 15 for x in c): return "TEXT", "more digits than a decimal number can hold exactly"
-        if dc: return "REAL", "decimal comma"
-        return "REAL", ""
-    return "TEXT", ""
+    return infer_clean(vals)[1:3]
 
 def load_table(base, grid):
     if len(grid) < 1: raise ValueError("empty table")
@@ -470,10 +501,11 @@ def load_table(base, grid):
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
     extra_cells = sum(1 for r in grid[1:] if len(r) > len(cols))
-    body = [(r + [""] * (len(cols) - len(r)))[:len(cols)] for r in grid[1:]]
-    types = []; kept = []; dcs = []
+    body = [r if len(r) == len(cols) else (r + [""] * (len(cols) - len(r)))[:len(cols)] for r in grid[1:]]   # most rows are already full width
+    columns = list(zip(*body)) if body else [[] for _ in cols]   # one C-speed transpose instead of a genexpr per column
+    types = []; kept = []; cleaned_cols = []
     for i in range(len(cols)):
-        t, why = infer_type([r[i] for r in body if str(r[i]).strip() != ""]); types.append(t); dcs.append(why == "decimal comma")
+        cl, t, why, _dc = infer_clean(columns[i]); types.append(t); cleaned_cols.append(cl)
         if why: kept.append((cols[i], why))
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     for cname, why in kept[:10]:
@@ -492,8 +524,14 @@ def load_table(base, grid):
                 if "already exists" not in str(e): raise
                 name = clean_name(name, list(META.keys()))   # leftover table outside META: take the next suffix
         else: raise ValueError("could not allocate a table name")
-        DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})',
-            [[_cell(r[i], types[i], dcs[i]) for i in range(len(cols))] for r in body])
+        final_cols = []
+        for i in range(len(cols)):
+            t = types[i]
+            if t == "TEXT": final_cols.append([None if str(v).strip() == "" else v for v in columns[i]])
+            else:
+                conv = int if t == "INTEGER" else float
+                final_cols.append([None if c == "" else conv(c) for c in cleaned_cols[i]])
+        DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})', list(zip(*final_cols)))
         DB.commit()
         META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
@@ -516,7 +554,10 @@ class _DSum:
     def __init__(self): self.t, self.n = decimal.Decimal(0), 0
     def step(self, v):
         if v is not None:
-            try: self.t += decimal.Decimal(str(v)); self.n += 1
+            try:
+                if isinstance(v, int): self.t += v   # ints are exact as-is: no str()/Decimal() round-trip
+                else: self.t += decimal.Decimal(str(v))
+                self.n += 1
             except decimal.InvalidOperation: pass
     def finalize(self):
         if not self.n: return None
@@ -528,7 +569,10 @@ class _DAvg:
     def __init__(self): self.t, self.n = decimal.Decimal(0), 0
     def step(self, v):
         if v is not None:
-            try: self.t += decimal.Decimal(str(v)); self.n += 1
+            try:
+                if isinstance(v, int): self.t += v   # ints are exact as-is: no str()/Decimal() round-trip
+                else: self.t += decimal.Decimal(str(v))
+                self.n += 1
             except decimal.InvalidOperation: pass
     def finalize(self):
         if not self.n: return None
@@ -643,13 +687,21 @@ def join_hints():
     return out
 
 def profile(table):
-    out = []
-    for c in META[table]["cols"]:
+    cols = META[table]["cols"]
+    parts = []; widths = []
+    for c in cols:
         n = f'"{c["name"]}"'
-        r = run_sql(f'SELECT COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), DAVG({n})' if c["type"] != "TEXT" else "") + f' FROM "{table}"')["rows"][0]
+        parts.append(f'COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), DAVG({n})' if c["type"] != "TEXT" else ""))
+        widths.append(6 if c["type"] != "TEXT" else 3)
+    row = run_sql(f'SELECT {", ".join(parts)} FROM "{table}"')["rows"][0]   # one scan for every column's counts
+    out = []; pos = 0
+    for c, w in zip(cols, widths):
+        r = row[pos:pos + w]; pos += w
         d = {"name": c["name"], "type": c["type"], "filled": r[0], "missing": r[1], "distinct": r[2]}
         if c["type"] != "TEXT": d.update(min=r[3], max=r[4], avg=r[5])
-        else: d["top"] = run_sql(f'SELECT {n}, COUNT(*) FROM "{table}" WHERE {n} IS NOT NULL GROUP BY {n} ORDER BY 2 DESC LIMIT 3')["rows"]
+        else:
+            n = f'"{c["name"]}"'
+            d["top"] = run_sql(f'SELECT {n}, COUNT(*) FROM "{table}" WHERE {n} IS NOT NULL GROUP BY {n} ORDER BY 2 DESC LIMIT 3')["rows"]
         out.append(d)
     return out
 
