@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -75,6 +75,7 @@ def rows_from_csv(data):
     return out
 
 def safe_zip(data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     z = zipfile.ZipFile(io.BytesIO(data))
     infos = z.infolist()
     if len(infos) > 5000: raise ValueError("archive has too many parts")
@@ -267,6 +268,28 @@ def num(v):
     except ValueError: return None
     return x if math.isfinite(x) else None
 
+def _cell(v, t):
+    if str(v).strip() == "": return None
+    if t == "INTEGER": return int(_clean(v))
+    if t == "REAL": return num(v)
+    return v
+
+INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
+def _clean(v): return str(v).replace(",", "").replace("$", "").strip()
+def infer_type(vals):
+    """INTEGER (exact, 64-bit), REAL (up to 15 significant digits) or TEXT. Anything that a number type
+    would change (leading zeros, more than 15 digits, beyond 64-bit) stays TEXT so the exact digits survive."""
+    if not vals: return "TEXT", ""
+    c = [_clean(v) for v in vals]
+    if all(INT_RE.match(x) for x in c):
+        if any(LEAD0_RE.match(x) for x in c): return "TEXT", "leading zeros"
+        if all(abs(int(x)) <= 9223372036854775807 for x in c): return "INTEGER", ""
+        return "TEXT", "numbers larger than 64 bits"
+    if all(num(v) is not None for v in vals):
+        if any(len(re.sub(r"\D", "", x.lower().split("e")[0]).lstrip("0")) > 15 for x in c): return "TEXT", "more digits than a decimal number can hold exactly"
+        return "REAL", ""
+    return "TEXT", ""
+
 def load_table(base, grid):
     if len(grid) < 1: raise ValueError("empty table")
     if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")
@@ -276,18 +299,18 @@ def load_table(base, grid):
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
     body = [r + [""] * (len(cols) - len(r)) for r in grid[1:]]
-    types = []
+    types = []; kept = []
     for i in range(len(cols)):
-        vals = [r[i] for r in body if str(r[i]).strip() != ""]
-        if vals and all(num(v) is not None for v in vals): types.append("REAL")
-        else: types.append("TEXT")
+        t, why = infer_type([r[i] for r in body if str(r[i]).strip() != ""]); types.append(t)
+        if why: kept.append((cols[i], why))
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
+    for cname, why in kept[:10]: notes.append(f'Column {cname} is kept as text to preserve its exact digits ({why}). Sums and averages need a number column.')
     if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
     name = clean_name(base, META.keys())
     with LOCK:
         DB.execute(f'CREATE TABLE "{name}" (' + ",".join(f'"{c}" {t}' for c, t in zip(cols, types)) + ")")
         DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})',
-            [[(num(r[i]) if types[i] == "REAL" and str(r[i]).strip() != "" else (r[i] if str(r[i]).strip() != "" else None)) for i in range(len(cols))] for r in body])
+            [[_cell(r[i], types[i]) for i in range(len(cols))] for r in body])
         DB.commit()
     META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
@@ -323,7 +346,7 @@ def run_sql(sql, params=(), limit=None):
             raise
     finally: con.close()
     truncated = len(rows) > cap
-    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else v) for v in r) for r in rows[:cap]]
+    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else (str(v) if isinstance(v, int) and abs(v) > 2 ** 53 else v)) for v in r) for r in rows[:cap]]   # big ints go out as text: JSON/JS would round them
     return {"columns": cols, "rows": rows, "truncated": truncated}
 
 # ---------- plain-English questions (idea: Vanna's text-to-SQL, rule-based, no paid LLM) ----------
@@ -334,18 +357,22 @@ def _find(words, cols):
         if hits and (best is None or hits > best[0]): best = (hits, c)
     return best[1] if best else None
 
-def ask(question, table):
-    sql, why, notes = _ask(question, table); return sql, why, notes
+class NeedAgg(Exception):
+    """The question names a number column but not what to do with it (total, average, count)."""
 
-def _ask(question, table):
+def ask(question, table, agg=None):
+    if agg not in (None, "SUM", "AVG", "COUNT", "MAX", "MIN"): raise ValueError("unknown aggregate")
+    sql, why, notes = _ask(question, table, agg); return sql, why, notes
+
+def _ask(question, table, agg_override=None):
     cols = META[table]["cols"]; q = question.lower().strip("?! .")
-    nums = [c for c in cols if c["type"] == "REAL"]; txts = [c for c in cols if c["type"] == "TEXT"]
+    nums = [c for c in cols if c["type"] in ("REAL", "INTEGER")]; txts = [c for c in cols if c["type"] == "TEXT"]
     words = re.findall(r"[a-z0-9]+", q); t = f'"{table}"'
     m_n = re.search(r"\b(top|bottom|first|best|worst)\s+(\d+)", q); limit = int(m_n.group(2)) if m_n else 10
     order = "ASC" if re.search(r"\b(bottom|lowest|least|worst|smallest)\b", q) else "DESC"
-    agg = "SUM"
+    agg = "SUM"; explicit = False
     for w, f in (("average", "AVG"), ("avg", "AVG"), ("mean", "AVG"), ("maximum", "MAX"), ("max", "MAX"), ("minimum", "MIN"), ("min", "MIN"), ("total", "SUM"), ("sum", "SUM")):
-        if re.search(rf"\b{w}\b", q): agg = f; break
+        if re.search(rf"\b{w}\b", q): agg = f; explicit = True; break
     by = re.split(r"\b(?:by|per|for each|each|across)\b", q, maxsplit=1)
     left, right = by[0].split(), (by[1].split() if len(by) > 1 else [])
     wants_count = re.search(r"\b(how many|count|number of)\b", q)
@@ -368,7 +395,14 @@ def _ask(question, table):
     if measure and not (named(left) or named(words) or (b and b is measure)): notes.append(f'No number column matched your words, so I used "{measure["name"]}".')
     if measure and len([c for c in nums if _find(words, [c])]) > 1: notes.append(f'More than one number column matched, I picked "{measure["name"]}".')
     if dim and len([c for c in txts if _find(right or left, [c])]) > 1: notes.append(f'More than one category column matched, I picked "{dim["name"]}".')
-    if re.search(r"\b(average|avg|mean|total|sum|max|min)", q) is None and measure: notes.append("You did not say total or average, so I used SUM.")
+    if measure and not explicit and agg_override is None: raise NeedAgg(measure["name"])   # never assume SUM: ask first
+    if agg_override: agg = agg_override
+    if agg == "COUNT":
+        if re.search(r"\b(over time|trend|monthly|per month|by month)\b", q):
+            d = next((c for c in cols if "date" in c["name"]), None)
+            if d: return f'SELECT substr("{d["name"]}",1,7) AS month, COUNT(*) AS row_count FROM {t} GROUP BY month ORDER BY month', "Number of rows per month.", notes
+        if dim: return f'SELECT "{dim["name"]}", COUNT(*) AS row_count FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}' + (f" LIMIT {limit}" if m_n else ""), f"Number of rows for each {dim['name']}.", notes
+        return f"SELECT COUNT(*) AS row_count FROM {t}", "Counting all rows.", notes
     if re.search(r"\b(over time|trend|monthly|per month|by month)\b", q):
         d = next((c for c in cols if "date" in c["name"]), None)
         if d and measure:
@@ -397,17 +431,21 @@ def profile(table):
     out = []
     for c in META[table]["cols"]:
         n = f'"{c["name"]}"'
-        r = run_sql(f'SELECT COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), ROUND(AVG({n}),2)' if c["type"] == "REAL" else "") + f' FROM "{table}"')["rows"][0]
+        r = run_sql(f'SELECT COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), ROUND(AVG({n}),2)' if c["type"] != "TEXT" else "") + f' FROM "{table}"')["rows"][0]
         d = {"name": c["name"], "type": c["type"], "filled": r[0], "missing": r[1], "distinct": r[2]}
-        if c["type"] == "REAL": d.update(min=r[3], max=r[4], avg=r[5])
+        if c["type"] != "TEXT": d.update(min=r[3], max=r[4], avg=r[5])
         else: d["top"] = run_sql(f'SELECT {n}, COUNT(*) FROM "{table}" WHERE {n} IS NOT NULL GROUP BY {n} ORDER BY 2 DESC LIMIT 3')["rows"]
         out.append(d)
     return out
 
 def to_markdown(table, limit=200):
-    r = run_sql(f'SELECT * FROM "{table}" LIMIT {limit}')
-    esc = lambda v: str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")
-    return "\n".join(["| " + " | ".join(r["columns"]) + " |", "|" + "---|" * len(r["columns"])] + ["| " + " | ".join(esc(v) for v in row) + " |" for row in r["rows"]])
+    """Returns (text, total_rows, shown_rows). A cut is stated in the text itself."""
+    total = run_sql(f'SELECT COUNT(*) FROM "{table}"')["rows"][0][0]
+    r = run_sql(f'SELECT * FROM "{table}" LIMIT {limit}', limit=limit)
+    esc = lambda v: re.sub(r"([\\`*_{}\[\]<>|#])", r"\\\1", str(v if v is not None else "")).replace("\n", " ")
+    lines = ["| " + " | ".join(esc(c) for c in r["columns"]) + " |", "|" + "---|" * len(r["columns"])] + ["| " + " | ".join(esc(v) for v in row) + " |" for row in r["rows"]]
+    if total > len(r["rows"]): lines += ["", f"_Showing the first {len(r['rows']):,} of {total:,} rows. Use the full Markdown download for everything._"]
+    return "\n".join(lines), total, len(r["rows"])
 
 def to_csv(table):
     r = run_sql(f'SELECT * FROM "{table}"', limit=1_000_000); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])
@@ -440,7 +478,7 @@ class H(BaseHTTPRequestHandler):
         if self.command == "POST" and org and urlparse(org).netloc.lower() != self.headers.get("Host", "").lower(): self._send(403, {"error": "cross-origin"}); return None
 
         if TOKEN and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
-            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"dl_token={TOKEN}; HttpOnly; SameSite=Strict; Path=/"}); return None
+            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"dl_token={TOKEN}; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if os.environ.get("COOKIE_SECURE") else "")}); return None
         if not self._authed(): self._send(401, {"error": "token required"}); return None
         return u
     def do_HEAD(self): self.do_GET()
@@ -455,7 +493,11 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/joins": return self._send(200, join_hints())
             if p == "/api/tables": return self._send(200, [{"name": k, **v} for k, v in META.items()])
             m = re.match(r"/api/(profile|md)/([\w]+)$", p)
-            if m and m[2] in META: return self._send(200, profile(m[2]) if m[1] == "profile" else {"markdown": to_markdown(m[2])})
+            if m and m[2] in META:
+                if m[1] == "profile": return self._send(200, profile(m[2]))
+                text, total, shown = to_markdown(m[2]); return self._send(200, {"markdown": text, "total": total, "shown": shown, "truncated": total > shown})
+            m = re.match(r"/export/([\w]+)\.md$", p)
+            if m and m[1] in META: return self._send(200, to_markdown(m[1], limit=200000)[0], "text/markdown", {"Content-Disposition": f'attachment; filename="{m[1]}.md"'})
             m = re.match(r"/export/([\w]+)\.csv$", p)
             if m and m[1] in META: return self._send(200, to_csv(m[1]), "text/csv", {"Content-Disposition": f'attachment; filename="{m[1]}.csv"'})
             m = re.match(r"/api/table/([\w]+)$", p)
@@ -486,7 +528,10 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/sql": return self._send(200, run_sql(req.get("sql", "")))
             if u.path == "/api/ask":
                 if req.get("table") not in META: raise ValueError("pick a table first")
-                sql, why, notes = ask(req.get("question", ""), req["table"]); r = run_sql(sql); r.update(sql=sql, explanation=why, notes=notes)
+                try: sql, why, notes = ask(req.get("question", ""), req["table"], req.get("agg"))
+                except NeedAgg as e:
+                    return self._send(200, {"choose": ["SUM", "AVG", "COUNT"], "measure": str(e), "explanation": f'Do you want the total, the average, or the number of rows for "{e}"? I will not guess.'})
+                r = run_sql(sql); r.update(sql=sql, explanation=why, notes=notes)
                 return self._send(200, r)
             self._send(404, {"error": "not found"})
         except Exception as e: self._send(400, {"error": str(e)[:300] or "bad request"})
@@ -500,6 +545,8 @@ def main():
     if host not in ("127.0.0.1", "localhost") and not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
     if host not in ("127.0.0.1", "localhost"): ALLOWED_HOSTS.add(host.lower())
     for f in sys.argv[1:]: print("loaded", ingest(f, open(f, "rb").read()))
+    if host not in ("127.0.0.1", "localhost"):
+        print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts, no rate limiting and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and do not share it between people.")
     print(f"DataLens {__version__} on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
     Srv((host, port), H).serve_forever()
 if __name__ == "__main__": main()
