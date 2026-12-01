@@ -6,9 +6,9 @@ import csv, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -475,6 +475,11 @@ CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' d
 def _read(name):
     with open(os.path.join(HERE, name), "rb") as f: return f.read()
 
+def _cd(name, ext):
+    """Content-Disposition with an ASCII fallback plus an RFC 5987 UTF-8 filename (Arabic names survive)."""
+    fb = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "export"
+    return {"Content-Disposition": f"attachment; filename=\"{fb}.{ext}\"; filename*=UTF-8''{quote(name, safe='')}.{ext}"}
+
 class H(BaseHTTPRequestHandler):
     server_version = "DataLens/" + __version__
     timeout = 15   # drop slow/stalled clients
@@ -515,9 +520,9 @@ class H(BaseHTTPRequestHandler):
                 if m[1] == "profile": return self._send(200, profile(m[2]))
                 text, total, shown = to_markdown(m[2]); return self._send(200, {"markdown": text, "total": total, "shown": shown, "truncated": total > shown})
             m = re.match(r"/export/([\w]+)\.md$", p)
-            if m and m[1] in META: return self._send(200, to_markdown(m[1], limit=200000)[0], "text/markdown", {"Content-Disposition": f'attachment; filename="{m[1]}.md"'})
+            if m and m[1] in META: return self._send(200, to_markdown(m[1], limit=200000)[0], "text/markdown", _cd(m[1], "md"))
             m = re.match(r"/export/([\w]+)\.csv$", p)
-            if m and m[1] in META: return self._send(200, to_csv(m[1]), "text/csv", {"Content-Disposition": f'attachment; filename="{m[1]}.csv"'})
+            if m and m[1] in META: return self._send(200, to_csv(m[1]), "text/csv", _cd(m[1], "csv"))
             m = re.match(r"/api/table/([\w]+)$", p)
             if m and m[1] in META:
                 off = max(0, int(qs.get("offset", ["0"])[0])); lim = min(500, max(1, int(qs.get("limit", ["50"])[0])))
