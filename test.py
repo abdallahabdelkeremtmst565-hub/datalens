@@ -101,7 +101,8 @@ class T(unittest.TestCase):
     def test_xlsx_many_rows_streams_and_notes(self):
         rows = "".join(f'<row r="{i}"><c r="A{i}"><v>{i}</v></c><c r="B{i}" t="inlineStr"><is><t>x</t></is></c></row>' for i in range(1, 250001))
         data = self._xlsx('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + rows + '</sheetData></worksheet>')
-        t = d.ingest("big.xlsx", data)[0]; self.assertLessEqual(d.run_sql(f"select count(*) from {t}")["rows"][0][0], 200000)
+        t = d.ingest("big.xlsx", data)[0]; self.assertLessEqual(d.run_sql(f"select count(*) from {t}")["rows"][0][0], 200001)   # first row is numeric, so it is kept as data under a generated header
+        self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["col_1", "col_2"])
         self.assertTrue(d.META[t]["notes"])
     def test_xlsx_shared_strings(self):
         data = self._xlsx('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>5</v></c></row></sheetData></worksheet>',
@@ -201,6 +202,14 @@ class Precision(unittest.TestCase):
         self.assertEqual(dict(d.run_sql(d.ask("amount by region", t, "AVG")[0])["rows"]), {"A": 15.0, "B": 5.0})
         self.assertEqual(dict(d.run_sql(d.ask("amount by region", t, "COUNT")[0])["rows"]), {"A": 2, "B": 1})
         self.assertEqual(dict(d.run_sql(d.ask("average amount by region", t)[0])["rows"]), {"A": 15.0, "B": 5.0})   # explicit word, no question
+    def test_grouped_ask_returns_every_group(self):
+        rows = "".join(f"R{i},{i}\n" for i in range(15))
+        t = d.ingest("r.csv", ("region,units\n" + rows).encode())[0]
+        sql, why, _n = d.ask("total units by region", t)
+        self.assertNotIn("LIMIT", sql)   # no silent top-10 cut
+        self.assertEqual(len(d.run_sql(sql)["rows"]), 15)
+        sql, _w, _n = d.ask("top 5 region by total units", t)
+        self.assertIn("LIMIT 5", sql); self.assertEqual(len(d.run_sql(sql)["rows"]), 5)
     def test_markdown_truncation_is_stated(self):
         t = d.ingest("m.csv", b"a\n" + b"x\n" * 205)[0]
         text, total, shown = d.to_markdown(t); self.assertEqual((total, shown), (205, 200)); self.assertIn("first 200 of 205 rows", text)
@@ -217,6 +226,29 @@ class Precision(unittest.TestCase):
         try: t = d.tables_from_pdf(make_pdf([f"line number {i} with some padding text" for i in range(60)]))["text"]
         finally: d.MAX_PDF_BYTES = old
         self.assertIn("cut after", t.note); self.assertLess(len(t), 40)
+
+class Headers(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def test_arabic_headers_kept(self):
+        t = d.ingest("expenses.csv", "البند,المبلغ\nقهوة,15\nغداء,60\n".encode())[0]
+        self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["البند", "المبلغ"])
+        self.assertEqual(d.META[t]["cols"][1]["type"], "INTEGER")
+        self.assertEqual(d.run_sql(f'select "المبلغ" from "{t}" order by 1')["rows"][0][0], 15)
+    def test_summary_tab_first_row_is_data(self):
+        t = d.ingest("summary.csv", b"Total,5000\nAverage,200\n")[0]
+        self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["col_1", "col_2"])
+        self.assertEqual(d.run_sql(f"select * from {t}")["rows"], [("Total", 5000), ("Average", 200)])
+        self.assertTrue(any("col_1" in n for n in d.META[t]["notes"]))
+    def test_generated_names_never_join(self):
+        d.ingest("a.csv", b"Total,1\nAvg,2\n"); d.ingest("b.csv", b"Sum,3\nCnt,4\n")
+        self.assertEqual(d.join_hints(), [])   # col_1/col_2 on both sides are placeholders, not keys
+    def test_giant_integer_cell_kept_as_text(self):
+        t = d.ingest("g.csv", b"n\n" + b"9" * 4500 + b"\n1\n")[0]   # int() on 4300+ digits raises; must stay TEXT
+        self.assertEqual(d.META[t]["cols"][0]["type"], "TEXT")
+        self.assertTrue(any("larger than 64 bits" in n for n in d.META[t]["notes"]))
+        self.assertEqual(d.run_sql(f"select max(length(n)) from {t}")["rows"][0][0], 4500)
 
 class HTTPTests(unittest.TestCase):
     @classmethod
@@ -256,6 +288,19 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/ask", json.dumps({"table": "s", "question": "amount by region", "agg": "DROP"}), a)[0], 400)
         st, body = self.req("GET", "/api/md/s", headers=a); self.assertIn("truncated", json.loads(body))
         self.assertEqual(self.req("GET", "/export/s.md", headers=a)[0], 200)
+    def test_ask_without_table_says_what_to_do(self):
+        a = {"Authorization": "Bearer tok123"}
+        st, body = self.req("POST", "/api/ask", json.dumps({"question": "how many rows"}), a)
+        self.assertEqual(st, 400); self.assertIn("No file is loaded yet", json.loads(body)["error"])
+        st, body = self.req("POST", "/api/ask", json.dumps({"table": "nope", "question": "how many rows"}), a)
+        self.assertEqual(st, 400); self.assertIn('No table named "nope"', json.loads(body)["error"])
+    def test_arabic_table_name_routes(self):
+        import urllib.parse
+        a = {"Authorization": "Bearer tok123"}
+        st, body = self.req("POST", "/api/upload", "البند,المبلغ\nقهوة,15\n".encode(), {**a, "X-Filename": urllib.parse.quote("مبيعات.csv")})
+        self.assertEqual(st, 200); enc = urllib.parse.quote(json.loads(body)["tables"][0])
+        for path in (f"/api/table/{enc}", f"/api/profile/{enc}", f"/api/md/{enc}", f"/export/{enc}.csv", f"/export/{enc}.md"):
+            self.assertEqual(self.req("GET", path, headers=a)[0], 200, path)   # percent-encoded non-ASCII names must resolve
     def test_upload_size_limit(self):
         old = d.MAX_UPLOAD; d.MAX_UPLOAD = 10
         try: self.assertEqual(self.req("POST", "/api/upload", b"a,b\n" + b"1,2\n" * 20, {"Authorization": "Bearer tok123", "X-Filename": "big.csv"})[0], 413)
