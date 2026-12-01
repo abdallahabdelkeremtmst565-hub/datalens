@@ -3,6 +3,7 @@
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.9+). See README for upstream credits."""
 import csv, io, json, os, re, sqlite3, subprocess, sys, tempfile, threading, zipfile, hmac, secrets
+import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -11,7 +12,10 @@ MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB = sqlite3.connect(":memory:", check_same_thread=False)
+URI = "file:datalens_mem?mode=memory&cache=shared"
+DB = sqlite3.connect(URI, uri=True, check_same_thread=False)   # writer / keeper connection
+QUERY_SECONDS = float(os.environ.get("QUERY_SECONDS", "3"))
+MAX_TABLES, MAX_COLS, MAX_SHEETS = 100, 1000, 50
 LOCK = threading.Lock()
 META = {}  # table -> {"source": filename, "cols": [...]}
 
@@ -34,8 +38,13 @@ def safe_zip(data):
     if sum(i.file_size for i in z.infolist()) > 100 * 1024 * 1024: raise ValueError("archive expands to more than 100 MB")
     return z
 def safe_xml(raw):
-    if b"<!DOCTYPE" in raw[:2048].upper() or b"<!ENTITY" in raw.upper(): raise ValueError("XML with DTD/entities is not allowed")
-    return ET.fromstring(raw)
+    """Parse XML but refuse any DOCTYPE/entity, in any encoding."""
+    if not (raw.startswith(b"<") or raw.startswith(b"\xef\xbb\xbf<")): raise ValueError("unsupported XML encoding")
+    def no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
+    from xml.parsers import expat
+    p = expat.ParserCreate(); p.StartDoctypeDeclHandler = no_dtd; p.EntityDeclHandler = no_dtd
+    try: p.Parse(raw, True); return ET.fromstring(raw)
+    except (expat.ExpatError, ET.ParseError) as e: raise ValueError("bad XML: " + str(e)[:100])
 
 def _x(tag): return "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}" + tag
 def tables_from_xlsx(data):
@@ -47,22 +56,27 @@ def tables_from_xlsx(data):
     wb = safe_xml(z.read("xl/workbook.xml"))
     rel = {r.get("Id"): r.get("Target") for r in safe_xml(z.read("xl/_rels/workbook.xml.rels"))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-    for sh in wb.iter(_x("sheet")):
+    for n_sheet, sh in enumerate(wb.iter(_x("sheet"))):
+        if n_sheet >= MAX_SHEETS: break
         target = rel[sh.get(rid)].lstrip("/")
         path = target if target.startswith("xl/") else "xl/" + target
         grid = []
         for row in safe_xml(z.read(path)).iter(_x("row")):
             cells = {}
             for c in row.iter(_x("c")):
-                col = re.match(r"[A-Z]+", c.get("r")).group(0)
+                m = re.match(r"[A-Z]{1,4}", c.get("r") or "")
+                if not m: continue
+                col = m.group(0)
                 idx = 0
-                for ch in col: idx = idx * 26 + ord(ch) - 64
+                for ch in col[:4]: idx = idx * 26 + ord(ch) - 64
+                if len(col) > 3 or idx > MAX_COLS: raise ValueError(f"sheet has more than {MAX_COLS} columns")
                 v = c.find(_x("v")); t = c.get("t")
                 if t == "inlineStr": val = "".join(x.text or "" for x in c.iter(_x("t")))
                 elif v is None: continue
                 elif t == "s": val = ss[int(v.text)]
                 else: val = v.text
                 cells[idx - 1] = val
+            if len(grid) >= 200001: break
             if cells: grid.append([cells.get(i, "") for i in range(max(cells) + 1)])
         out[sh.get("name")] = grid
     return out
@@ -81,7 +95,7 @@ def tables_from_docx(data):
 def tables_from_pdf(data):
     with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
         f.write(data); f.flush()
-        try: txt = subprocess.run(["pdftotext", "-layout", f.name, "-"], capture_output=True, timeout=30, check=True).stdout.decode("utf-8", "replace")
+        try: txt = subprocess.run(["pdftotext", "-layout", f.name, "-"], capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
         except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed")
     out = {"text": [["page", "line", "text"]]}
     for p, page in enumerate(txt.split("\f"), 1):
@@ -89,7 +103,8 @@ def tables_from_pdf(data):
     return out
 
 def tables_from_json(data):
-    obj = json.loads(data.decode("utf-8-sig"))
+    try: obj = json.loads(data.decode("utf-8-sig"))
+    except RecursionError: raise ValueError("JSON nested too deeply")
     if isinstance(obj, dict):
         lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
         obj = lists[0] if lists else [obj]
@@ -115,6 +130,8 @@ def num(v):
 
 def load_table(base, grid):
     if len(grid) < 1: raise ValueError("empty table")
+    if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")
+    grid = [r[:MAX_COLS] for r in grid]
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
     body = [r + [""] * (len(cols) - len(r)) for r in grid[1:]]
@@ -140,20 +157,30 @@ def ingest(filename, data):
     return made
 
 # ---------- read-only SQL (idea: Datasette's read-only SQL console) ----------
+BAD_FUNCS = {"load_extension", "randomblob", "zeroblob", "readfile", "writefile", "fts3_tokenizer"}
 def _auth(action, a, b, db, src):
-    ok = (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION)
-    return sqlite3.SQLITE_OK if action in ok else sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION: return sqlite3.SQLITE_DENY if (b or "").lower() in BAD_FUNCS else sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, 33) else sqlite3.SQLITE_DENY  # 33 = SQLITE_RECURSIVE
 
 def run_sql(sql, params=()):
+    """Each query gets its own read-only connection with a time limit, so one slow query never blocks others."""
     sql = sql.strip().rstrip(";")
+    if len(sql) > 20000: raise ValueError("query too long")
     if ";" in sql or not re.match(r"(?is)^\s*(select|with)\b", sql): raise ValueError("Only a single SELECT query is allowed")
-    with LOCK:
-        DB.set_authorizer(_auth)
+    con = sqlite3.connect(URI, uri=True, timeout=5)
+    try:
+        con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth)
+        deadline = time.monotonic() + QUERY_SECONDS
+        con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         try:
-            cur = DB.execute(sql, params); cols = [d[0] for d in cur.description]
+            cur = con.execute(sql, params); cols = [d[0] for d in cur.description]
             rows = cur.fetchmany(MAX_ROWS + 1)
-        finally: DB.set_authorizer(None)
-    return {"columns": cols, "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS}
+        except sqlite3.OperationalError as e:
+            if "interrupted" in str(e): raise ValueError(f"query stopped after {QUERY_SECONDS:g}s limit")
+            raise
+    finally: con.close()
+    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else v) for v in r) for r in rows[:MAX_ROWS]]
+    return {"columns": cols, "rows": rows, "truncated": len(rows) > MAX_ROWS}
 
 # ---------- plain-English questions (idea: Vanna's text-to-SQL, rule-based, no paid LLM) ----------
 def _find(words, cols):
@@ -196,6 +223,17 @@ def ask(question, table):
         return f'SELECT {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows."
     return f"SELECT * FROM {t} LIMIT 20", "I could not match your words to columns, so here are the first rows. Try: top 5 <category> by <number column>."
 
+def join_hints():
+    """Suggest joins: columns with the same name and type in two different tables."""
+    out = []; names = list(META)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            for ca in META[a]["cols"]:
+                for cb in META[b]["cols"]:
+                    if ca["name"] == cb["name"] and ca["type"] == cb["type"]:
+                        out.append({"a": a, "b": b, "column": ca["name"], "sql": f'SELECT * FROM "{a}" JOIN "{b}" ON "{a}"."{ca["name"]}" = "{b}"."{ca["name"]}" LIMIT 50'})
+    return out
+
 def profile(table):
     out = []
     for c in META[table]["cols"]:
@@ -214,13 +252,14 @@ def to_markdown(table, limit=200):
 
 def to_csv(table):
     r = run_sql(f'SELECT * FROM "{table}"'); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])
-    for row in r["rows"]: w.writerow(["'" + v if isinstance(v, str) and v[:1] in "=+-@" else v for v in row])  # block CSV formula injection
+    for row in r["rows"]: w.writerow(["'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v for v in row])  # block CSV formula injection
     return buf.getvalue()
 
 # ---------- HTTP ----------
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
 class H(BaseHTTPRequestHandler):
     server_version = "DataLens"
+    timeout = 15   # drop slow/stalled clients
     def log_message(self, *a): pass
     def _send(self, code, body, ctype="application/json", extra=None):
         b = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body, default=str)).encode()
@@ -233,6 +272,11 @@ class H(BaseHTTPRequestHandler):
         return hmac.compare_digest(got.encode(), TOKEN.encode())
     def _guard(self):
         u = urlparse(self.path)
+        host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in ALLOWED_HOSTS: self._send(403, {"error": "bad host"}); return None   # DNS-rebinding guard
+        org = self.headers.get("Origin")
+        if self.command == "POST" and org and urlparse(org).netloc.lower() != self.headers.get("Host", "").lower(): self._send(403, {"error": "cross-origin"}); return None
+
         if TOKEN and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
             self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"dl_token={TOKEN}; HttpOnly; SameSite=Strict; Path=/"}); return None
         if not self._authed(): self._send(401, {"error": "token required"}); return None
@@ -244,6 +288,7 @@ class H(BaseHTTPRequestHandler):
         p = u.path; qs = parse_qs(u.query)
         try:
             if p == "/": return self._send(200, open(os.path.join(HERE, "index.html"), "rb").read(), "text/html")
+            if p == "/api/joins": return self._send(200, join_hints())
             if p == "/api/tables": return self._send(200, [{"name": k, **v} for k, v in META.items()])
             m = re.match(r"/api/(profile|md)/([\w]+)$", p)
             if m and m[2] in META: return self._send(200, profile(m[2]) if m[1] == "profile" else {"markdown": to_markdown(m[2])})
@@ -267,6 +312,7 @@ class H(BaseHTTPRequestHandler):
         if not u: return
         try:
             n = int(self.headers.get("Content-Length", "0"))
+            if n < 0: raise ValueError("bad length")
             if n > MAX_UPLOAD: return self._send(413, {"error": "file too large"})
             body = self.rfile.read(n)
             if u.path == "/api/upload":
@@ -278,13 +324,17 @@ class H(BaseHTTPRequestHandler):
                 sql, why = ask(req.get("question", ""), req["table"]); r = run_sql(sql); r.update(sql=sql, explanation=why)
                 return self._send(200, r)
             self._send(404, {"error": "not found"})
-        except (ValueError, sqlite3.Error, zipfile.BadZipFile, KeyError, ET.ParseError, json.JSONDecodeError) as e: self._send(400, {"error": str(e)[:300]})
+        except Exception as e: self._send(400, {"error": str(e)[:300] or "bad request"})
+
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"} | {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+class Srv(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 64
 
 def main():
     global TOKEN
     port = int(os.environ.get("PORT", "8765")); host = os.environ.get("HOST", "127.0.0.1")
     if host not in ("127.0.0.1", "localhost") and not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
+    if host not in ("127.0.0.1", "localhost"): ALLOWED_HOSTS.add(host.lower())
     for f in sys.argv[1:]: print("loaded", ingest(f, open(f, "rb").read()))
     print(f"DataLens on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
-    ThreadingHTTPServer((host, port), H).serve_forever()
+    Srv((host, port), H).serve_forever()
 if __name__ == "__main__": main()
