@@ -26,51 +26,84 @@ __version__ = "1.0.0"
 FLOAT_SIG_DIGITS = 15         # a float holds at most this many significant digits exactly
 INT64_MAX = 9223372036854775807
 
-THOUSANDS_RE = re.compile(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?")   # fullmatch: 1,234 / 1,234.56 (never 0,123)
-DECIMAL_COMMA_RE = re.compile(r"[+-]?\d+,\d+")                     # fullmatch: 1,25 / 0,001
-AMBIGUOUS_COMMA_RE = re.compile(r"[+-]?[1-9]\d{0,2}(,\d{3})+")     # fullmatch: 1,234 with no decimal tail: thousands or decimal, the locale decides
-NON_DIGIT_RE = re.compile(r"\D")
+# Every digit class is re.ASCII: JavaScript \d is ASCII-only, Python's matches Arabic-Indic and other
+# Unicode digits, and the browser copy must reach the same verdict on the same bytes.
+THOUSANDS_RE = re.compile(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", re.ASCII)   # fullmatch: 1,234 / 1,234.56 (never 0,123)
+EU_RE = re.compile(r"[+-]?[1-9]\d{0,2}(\.\d{3})+,\d+", re.ASCII)              # fullmatch: 1.234,56 / 12.345.678,9 (dots are valid 3-digit groups)
+DECIMAL_COMMA_RE = re.compile(r"[+-]?\d+,\d+", re.ASCII)                     # fullmatch: 1,25 / 0,001
+AMBIGUOUS_COMMA_RE = re.compile(r"[+-]?[1-9]\d{0,2}(,\d{3})+", re.ASCII)     # fullmatch: 1,234 with no decimal tail: thousands or decimal, the locale decides
+TWO_GROUP_RE = re.compile(r"[+-]?[1-9]\d{0,2},\d{3}", re.ASCII)              # fullmatch: exactly one 3-digit comma group (1,234)
+NON_DIGIT_RE = re.compile(r"\D", re.ASCII)
 NONZERO_RE = re.compile(r"[1-9]")
+EXP_RE = re.compile(r"[+-]?\d+", re.ASCII)                                   # fullmatch: a clean exponent tail
+FINAL_RE = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", re.ASCII)   # fullmatch: the anchored ASCII contract the browser copy validates before parsing
 
+
+_WS = " \t\n\x0b\x0c\r\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+def _trim(s):
+    """Exactly the characters JavaScript's String.prototype.trim() removes. Python's str.strip()
+    also strips \x1c-\x1f and \x85, which JS keeps - that gap breaks py/JS parity in DiffSheet."""
+    return s.strip(_WS)
 
 def ambiguous_comma(s):
     """True for values like 1,234 that read as 1234 (dot locale) or 1.234 (comma locale): warn, never guess quietly."""
-    return bool(AMBIGUOUS_COMMA_RE.fullmatch(str(s).strip()))
+    return bool(AMBIGUOUS_COMMA_RE.fullmatch(_trim(str(s))))
 
 
 def decimal_comma_shape(s):
     """True for values like 1,25 or 0,001 whose comma can only be a decimal mark (never a valid thousands group)."""
-    s = str(s).strip()
-    return bool(DECIMAL_COMMA_RE.fullmatch(s)) and not bool(re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s))
+    s = _trim(str(s))
+    return bool(DECIMAL_COMMA_RE.fullmatch(s)) and not bool(TWO_GROUP_RE.fullmatch(s))
 
 
 def num(v):
     """Parse a typed number, US-leaning on ambiguity. None when the text is not a faithful float."""
-    s = str(v).replace("$", "").strip()
+    s = _trim(str(v).replace("$", ""))
     if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
-        elif THOUSANDS_RE.fullmatch(s): s = s.replace(",", "")                                    # 1,234 / 1,234.5
-        elif DECIMAL_COMMA_RE.fullmatch(s): s = s.replace(",", ".")                               # 1,25 / 0,001
+    mant, exp = s, ""
+    if "e" in s.lower():
+        head, _, tail = s.lower().partition("e")
+        if not EXP_RE.fullmatch(tail): return None   # one clean exponent marker or none
+        mant, exp = head, "e" + tail
+    if "," in mant:
+        if "." in mant and mant.rindex(",") > mant.rindex("."):   # 1.234,56: the dots must be valid 3-digit groups, never stripped blind
+            if not EU_RE.fullmatch(mant): return None
+            mant = mant.replace(".", "").replace(",", ".")
+        elif THOUSANDS_RE.fullmatch(mant): mant = mant.replace(",", "")                                    # 1,234 / 1,234.5
+        elif DECIMAL_COMMA_RE.fullmatch(mant): mant = mant.replace(",", ".")                               # 1,25 / 0,001
         else: return None   # a comma that fits no known pattern ("1,2,3"): refuse, never strip-and-fabricate
-    try: x = float(s)
+    if not FINAL_RE.fullmatch(mant + exp): return None   # interior whitespace, Unicode digits and stray markers never reach float()
+    try: x = float(mant + exp)
     except ValueError: return None
     if not math.isfinite(x): return None
-    if x == 0.0 and NONZERO_RE.search(s.lower().split("e")[0]): return None   # underflowed to 0.0: unrepresentable, not zero
+    if x == 0.0 and NONZERO_RE.search(mant): return None   # underflowed to 0.0: unrepresentable, not zero
     return x
 
 
 def num_eu(v):
     """num() with every comma read as a decimal mark: used when the column's locale is decimal-comma."""
-    s = str(v).replace("$", "").strip()
+    s = _trim(str(v).replace("$", ""))
     if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(".") > s.rindex(","): s = s.replace(",", "")   # a US-shaped value stays US
-        else: s = s.replace(".", "").replace(",", ".")   # 0,001 / 1,25 / 1.234,56 (malformed tails fail at float())
-    try: x = float(s)
+    mant, exp = s, ""
+    if "e" in s.lower():
+        head, _, tail = s.lower().partition("e")
+        if not EXP_RE.fullmatch(tail): return None   # one clean exponent marker or none
+        mant, exp = head, "e" + tail
+    if "," in mant:
+        if "." in mant and mant.rindex(".") > mant.rindex(","):   # a US-shaped value stays US, but only with valid thousands groups
+            if not THOUSANDS_RE.fullmatch(mant): return None
+            mant = mant.replace(",", "")
+        elif "." in mant:   # 1.234,56: the dots must be valid 3-digit groups, never stripped blind
+            if not EU_RE.fullmatch(mant): return None
+            mant = mant.replace(".", "").replace(",", ".")
+        else:   # 0,001 / 1,25: exactly one comma with digits on both sides is a decimal mark
+            if not DECIMAL_COMMA_RE.fullmatch(mant): return None
+            mant = mant.replace(",", ".")
+    if not FINAL_RE.fullmatch(mant + exp): return None   # interior whitespace, Unicode digits and stray markers never reach float()
+    try: x = float(mant + exp)
     except ValueError: return None
     if not math.isfinite(x): return None
-    if x == 0.0 and NONZERO_RE.search(s.lower().split("e")[0]): return None
+    if x == 0.0 and NONZERO_RE.search(mant): return None   # underflowed to 0.0: unrepresentable, not zero
     return x
 
 
@@ -79,10 +112,10 @@ def column_decimal_comma(vals):
     or a comma group that cannot be a thousands group (1,25, 1234,56, 0,001: thousands groups are 3 digits and never 0-padded).
     Ambiguous values like 1,234 follow the column."""
     for v in vals:
-        s = str(v).strip()
+        s = _trim(str(v))
         if "," not in s: continue
         if "." in s and s.rindex(",") > s.rindex("."): return True
-        if DECIMAL_COMMA_RE.fullmatch(s) and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s): return True
+        if DECIMAL_COMMA_RE.fullmatch(s) and not TWO_GROUP_RE.fullmatch(s): return True
     return False
 
 
@@ -91,22 +124,28 @@ def parse_column(vals, decimal="auto"):
     decimal: "auto" (decide from the column), "comma" (force decimal-comma), "dot" (force num()).
     Returns (parsed, decimal_comma_used): one entry per value, None for blanks and unparseable text."""
     if decimal not in ("auto", "comma", "dot"): raise ValueError(f"unknown decimal mode {decimal!r}")
-    dc = decimal == "comma" or (decimal != "dot" and column_decimal_comma(v for v in vals if str(v).strip() != ""))
+    dc = decimal == "comma" or (decimal != "dot" and column_decimal_comma(v for v in vals if _trim(str(v)) != ""))
     f = num_eu if dc else num
-    return [f(v) if str(v).strip() != "" else None for v in vals], dc
+    return [f(v) if _trim(str(v)) != "" else None for v in vals], dc
 
 
 def clean(v, decimal_comma=False):
     """Canonicalize a typed number to the exact text num()/num_eu() parses (so int()/float() reproduce it).
     With decimal_comma=True every comma is a decimal mark. A value that fits no known pattern is returned unchanged."""
-    s = str(v).replace("$", "").strip()
+    s = _trim(str(v).replace("$", ""))
     if "," not in s: return s
+    mant, exp = s, ""
+    if "e" in s.lower():
+        head, _, tail = s.lower().partition("e")
+        if not EXP_RE.fullmatch(tail): return s   # no clean exponent: leave the text untouched
+        mant, exp = head, "e" + tail
     if decimal_comma:
-        if "." in s and s.rindex(".") > s.rindex(","): return s.replace(",", "")   # US shape stays US (matches num_eu)
-        return s.replace(".", "").replace(",", ".")
-    if "." in s and s.rindex(",") > s.rindex("."): return s.replace(".", "").replace(",", ".")
-    if THOUSANDS_RE.fullmatch(s): return s.replace(",", "")
-    if DECIMAL_COMMA_RE.fullmatch(s): return s.replace(",", ".")
+        if "." in mant and mant.rindex(".") > mant.rindex(","): return mant.replace(",", "") + exp if THOUSANDS_RE.fullmatch(mant) else s   # US shape stays US (matches num_eu)
+        if "." in mant and not EU_RE.fullmatch(mant): return s
+        return mant.replace(".", "").replace(",", ".") + exp if ("." in mant or DECIMAL_COMMA_RE.fullmatch(mant)) else s
+    if "." in mant and mant.rindex(",") > mant.rindex("."): return mant.replace(".", "").replace(",", ".") + exp if EU_RE.fullmatch(mant) else s
+    if THOUSANDS_RE.fullmatch(mant): return mant.replace(",", "") + exp
+    if DECIMAL_COMMA_RE.fullmatch(mant): return mant.replace(",", ".") + exp
     return s
 
 
