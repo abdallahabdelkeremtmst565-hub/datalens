@@ -84,8 +84,8 @@ class T(unittest.TestCase):
     def test_ambiguity_notes(self):
         t = d.ingest("m.csv", b"region,sales,cost\nA,1,2\nB,3,4\n")[0]
         _, _, notes = d.ask("top 2 region by total margin", t); self.assertTrue(any("No number column" in n for n in notes))
-    def _xlsx(self, sheet_xml, shared=None, styles=None):
-        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+    def _xlsx(self, sheet_xml, shared=None, styles=None, stored=False):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
         z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
         z.writestr("xl/worksheets/sheet1.xml", sheet_xml)
@@ -105,7 +105,8 @@ class T(unittest.TestCase):
         self.assertEqual([r[1] for r in rows], [5, 7])   # plain numbers untouched
     def test_xlsx_huge_format_code_is_fast(self):
         import time as _t
-        evil = "[" * 1_000_000 + "m"   # quadratic-regex bait: 1 MB of brackets, no closing one
+        import random
+        evil = "".join(random.Random(7).choice("[[[abcdefgh") for _ in range(1_000_000))   # quadratic-regex bait: 1 MB of brackets, no closing one, incompressible
         styles = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="' + evil + '"/></numFmts><cellXfs count="1"><xf numFmtId="164"/></cellXfs></styleSheet>'
         xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2" s="0"><v>5</v></c></row></sheetData></worksheet>'
         t0 = _t.time(); t = d.ingest("evil.xlsx", self._xlsx(xml, styles=styles))[0]
@@ -146,6 +147,104 @@ class T(unittest.TestCase):
         for q in ["count by region", "how many rows per region", "number of orders by region"]:
             sql, _, _n = d.ask(q, t); self.assertIn("COUNT(*)", sql, q); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 2, "B": 1}, q)
         sql, _, _n = d.ask("total amount by region", t); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 30, "B": 5})
+    def test_table_cap_holds_under_concurrent_uploads(self):
+        import threading
+        old = d.MAX_TABLES; d.MAX_TABLES = len(d.META) + 5
+        try:
+            errs = []
+            def up(i):
+                try: d.ingest(f"c{i}.csv", b"a\n1\n")
+                except ValueError as e: errs.append(str(e))
+            ts = [threading.Thread(target=up, args=(i,)) for i in range(20)]
+            [t.start() for t in ts]; [t.join() for t in ts]
+            self.assertLessEqual(len(d.META), d.MAX_TABLES)   # the cap holds even with a race
+            self.assertEqual(len(errs), 15)   # exactly five uploads got in
+        finally: d.MAX_TABLES = old
+    def test_same_name_uploads_all_load(self):
+        import threading
+        res, errs = [], []
+        def up():
+            try: res.extend(d.ingest("same.csv", b"a\n1\n"))
+            except Exception as e: errs.append(str(e))
+        ts = [threading.Thread(target=up) for _ in range(20)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(errs, [])   # no spurious "already exists" 400s
+        self.assertEqual(len(set(res)), 20)   # twenty distinct suffixed tables
+    def test_lone_decimal_comma_is_real_and_warns(self):
+        t = d.ingest("m.csv", 'price\n"1,25"\n"2,50"\n'.encode())[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "REAL")
+        self.assertTrue(any("decimal comma" in n for n in d.META[t]["notes"]))
+        self.assertEqual(d.run_sql(f"select price from {t}")["rows"], [(1.25,), (2.5,)])   # not 125 and 250
+    def test_docx_clip_is_noted(self):
+        W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        big = "x" * 6000
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>{big}</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        z.close(); t = d.ingest("c.docx", b.getvalue())[0]
+        self.assertTrue(any("shortened" in n for n in d.META[t]["notes"]))
+    def test_xlsx_clip_is_noted(self):
+        big = "y" * 6000
+        xml = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+               '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
+               f'<row r="2"><c r="A2" t="inlineStr"><is><t>{big}</t></is></c></row></sheetData></worksheet>')
+        t = d.ingest("c.xlsx", self._xlsx(xml, stored=True))[0]
+        self.assertTrue(any("shortened" in n for n in d.META[t]["notes"]))
+    def test_json_clip_is_noted(self):
+        t = d.ingest("c.json", json.dumps([{"a": "z" * 6000}]).encode())[0]
+        self.assertTrue(any("shortened" in n for n in d.META[t]["notes"]))
+    def test_pdf_timeout_is_disclosed(self):
+        import subprocess, threading
+        class FakePipe:
+            def write(self, b): pass
+            def close(self): pass
+        class FakeP:
+            def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def read(self, n=-1): return b"partial text"
+            def kill(self): pass
+            def wait(self): return -9
+        class FireNow:
+            def __init__(s, sec, fn): s.fn = fn
+            def start(s): s.fn()
+            def cancel(s): pass
+        oldp, oldt = subprocess.Popen, threading.Timer
+        subprocess.Popen, threading.Timer = FakeP, FireNow
+        try: out = d.tables_from_pdf(b"%PDF-1.4 fake")
+        finally: subprocess.Popen, threading.Timer = oldp, oldt
+        self.assertIn("partial", out["text"].note)
+    def test_thousands_pattern_is_not_flagged(self):
+        t = d.ingest("m.csv", b"amount\n1,234\n2,345\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "INTEGER")
+        self.assertFalse(any("decimal comma" in n for n in d.META[t]["notes"]))   # unambiguous thousands: no warning
+        self.assertEqual(d.run_sql(f'select DSUM("amount") from {t}')["rows"][0][0], 3579)
+    def test_integer_sum_overflow_errors_but_dsum_is_exact(self):
+        t = d.ingest("big.csv", b"a\n9223372036854775807\n1\n")[0]
+        with self.assertRaises(Exception): d.run_sql(f"select sum(a) from {t}")   # SQLite errors, never wraps silently
+        self.assertEqual(d.run_sql(f'select DSUM("a") from {t}')["rows"][0][0], "9223372036854775808")   # DSUM stays exact, as text
+    def test_davg_is_exact(self):
+        t = d.ingest("m.csv", b"a\n0.1\n0.2\n")[0]
+        self.assertEqual(d.run_sql(f'select DAVG("a") from {t}')["rows"][0][0], 0.15)
+        t = d.ingest("h.csv", b"a\n9007199254740993\n9007199254740993\n")[0]
+        self.assertEqual(d.run_sql(f'select DAVG("a") from {t}')["rows"][0][0], "9007199254740993")   # float AVG would round to ...992
+    def test_ask_avg_uses_exact_decimals(self):
+        t = d.ingest("m.csv", b"amount\n0.1\n0.2\n")[0]
+        sql, _, _n = d.ask("average amount", t)
+        self.assertIn("DAVG", sql); self.assertEqual(d.run_sql(sql)["rows"][0][0], 0.15)
+    def test_cli_skips_oversize_before_reading(self):
+        import sys, os, tempfile, io as _io, contextlib, resource
+        f = tempfile.NamedTemporaryFile(suffix=".csv", delete=False); f.write(b"a\n" + b"1\n" * 100); f.close()
+        f2 = tempfile.NamedTemporaryFile(suffix=".csv", delete=False); f2.write(b"a\n1\n"); f2.close()
+        class FakeSrv:
+            def __init__(self, *a): pass
+            def serve_forever(self): pass
+        old = (sys.argv, d.MAX_INPUT, d.MAX_TOTAL_INPUT, d.Srv, resource.getrlimit(resource.RLIMIT_AS))
+        sys.argv, d.MAX_INPUT, d.MAX_TOTAL_INPUT, d.Srv = ["datalens.py", f.name, f2.name], 10, 1000, FakeSrv
+        try:
+            with contextlib.redirect_stdout(_io.StringIO()) as cap: d.main()
+            out = cap.getvalue()
+        finally:
+            sys.argv, d.MAX_INPUT, d.MAX_TOTAL_INPUT, d.Srv, _ = old
+            resource.setrlimit(resource.RLIMIT_AS, old[4]); os.unlink(f.name); os.unlink(f2.name)
+        self.assertIn("skipped", out); self.assertIn(os.path.basename(f2.name).split(".")[0], out)   # oversize rejected before any read, the small file still loaded
     def test_dsum_aggregate_is_exact(self):
         t = d.ingest("m.csv", b"amount\n0.1\n0.2")[0]
         self.assertEqual(d.run_sql(f'SELECT DSUM("amount") FROM {t}')["rows"][0][0], 0.3)   # plain SUM gives 0.30000000000000004
@@ -163,7 +262,8 @@ class T(unittest.TestCase):
         W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
         runs = "<w:r><w:t>a</w:t></w:r>" * 400_000   # many tiny text runs: must stay linear
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
-        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        zi = zipfile.ZipInfo("word/document.xml"); zi.compress_type = zipfile.ZIP_STORED   # stored, so the zip-ratio guard does not eat the fixture
+        z.writestr(zi, f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
         z.close(); t0 = time.time(); t = d.ingest("runs.docx", b.getvalue())[0]
         self.assertLess(time.time() - t0, 2)
     def test_xlsx_many_text_runs_fast(self):
@@ -172,7 +272,7 @@ class T(unittest.TestCase):
         xml = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
                '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
                '<row r="2"><c r="A2" t="inlineStr"><is>' + runs + '</is></c></row></sheetData></worksheet>')
-        t0 = time.time(); d.ingest("fast.xlsx", self._xlsx(xml)); self.assertLess(time.time() - t0, 2)
+        t0 = time.time(); d.ingest("fast.xlsx", self._xlsx(xml, stored=True)); self.assertLess(time.time() - t0, 2)
     def test_docx_nested_table_then_more_cells(self):
         W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
         inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
@@ -191,6 +291,9 @@ class T(unittest.TestCase):
     def test_bad_inputs(self):
         for name, data in [("x.exe", b"MZ"), ("x.xlsx", b"notzip"), ("x.json", b"{}"), ("x.csv", b"")]:
             with self.assertRaises(Exception, msg=name): d.ingest(name, data)
+    def test_zip_ratio_bomb_rejected(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); z.writestr("word/document.xml", "a" * (3 * 1024 * 1024)); z.close()
+        with self.assertRaises(ValueError): d.ingest("b.docx", b.getvalue())   # 3 MB from a few KB: over the 100:1 ratio cap
     def test_zip_bomb_guard(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); z.writestr("xl/workbook.xml", "0" * (101 * 1024 * 1024)); z.close()
         with self.assertRaises(Exception): d.ingest("x.xlsx", b.getvalue())
@@ -383,10 +486,49 @@ class HTTPTests(unittest.TestCase):
         self.assertNotIn(b"<script>", self.req("GET", "/", headers={"Authorization": "Bearer tok123"})[1]); self.assertNotIn(b"style=", self.req("GET", "/", headers={"Authorization": "Bearer tok123"})[1])
         for h in ("Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options"): self.assertTrue(r.getheader(h))
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
+    @unittest.skipUnless(os.name == "posix" and os.path.exists("/proc/self/status"), "needs setrlimit and /proc")
+    def test_memory_bomb_fails_and_server_survives(self):
+        import resource
+        bomb = "with recursive r(x) as (select 'aaaaaaaa' union all select x||x from r limit 40) select max(length(x)) from r"
+        a = {"Authorization": "Bearer tok123"}
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        with open("/proc/self/status") as f: vm = int(next(l for l in f if l.startswith("VmSize:")).split()[1]) * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (vm + 400 * 1024**2, hard))   # same mechanism main() applies, tightened for the test
+        try:
+            st, _body = self.req("POST", "/api/sql", json.dumps({"sql": bomb}), a)
+            self.assertEqual(st, 400)   # an error, not a dead process
+        finally:
+            resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+        self.assertEqual(self.req("GET", "/api/tables", headers=a)[0], 200)   # the server survived
     def test_stalled_client_is_dropped(self):
         import socket, time
         self.assertEqual(d.H.timeout, 15)
         s = socket.create_connection(("127.0.0.1", self.port)); s.send(b"POST /api/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n")
         self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)  # other clients still served
         s.close()
+class DecimalCommaTests(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def test_decimal_comma_column(self):
+        t = d.ingest("de.csv", b"rate;value\na;1,25\nb;1234,56\nc;0,001\n")[0]
+        self.assertEqual(d.META[t]["cols"][1]["type"], "REAL")
+        self.assertTrue(any("decimal comma" in n for n in d.META[t]["notes"]))
+        self.assertEqual(d.run_sql(f'SELECT "value" FROM {t} ORDER BY rowid')["rows"], [(1.25,), (1234.56,), (0.001,)])
+    def test_ambiguous_value_follows_the_column(self):
+        t = d.ingest("de.csv", b"a;x\n1;0,001\n2;1,25\n")[0]
+        self.assertEqual(d.META[t]["cols"][1]["type"], "REAL")
+        self.assertEqual(d.run_sql(f'SELECT x FROM {t} ORDER BY rowid')["rows"], [(0.001,), (1.25,)])
+    def test_single_column_decimal_comma_csv(self):
+        t = d.ingest("r.csv", b"rate\n0,001\n0,002\n0,010\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "REAL")
+        self.assertEqual(d.run_sql(f'SELECT rate FROM {t} ORDER BY rowid')["rows"], [(0.001,), (0.002,), (0.01,)])
+    def test_extra_cells_warned_and_dropped(self):
+        t = d.ingest("x.csv", b"a\n1\n2,99\n")[0]
+        self.assertTrue(any("more cells than the header" in n for n in d.META[t]["notes"]))
+        self.assertEqual(d.run_sql(f'SELECT a FROM {t} ORDER BY rowid')["rows"], [(1,), (2,)])
+    def test_thousands_ints_still_plain(self):
+        t = d.ingest("k.csv", b"a;n\nx;1,234\ny;2,345\n")[0]
+        self.assertEqual(d.META[t]["cols"][1]["type"], "INTEGER")
+        self.assertFalse(any("decimal comma" in n for n in d.META[t]["notes"]))
 if __name__ == "__main__": unittest.main()
