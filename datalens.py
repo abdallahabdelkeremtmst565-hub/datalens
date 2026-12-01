@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
-Zero third-party dependencies (Python 3.9+). See README for upstream credits."""
+Zero third-party dependencies (Python 3.10+). See README for upstream credits."""
 import csv, datetime, decimal, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.18.0"
+__version__ = "0.19.1"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -23,6 +24,7 @@ META = {}  # table -> {"source": filename, "cols": [...]}
 # ---------- converters (idea: Microsoft markitdown, re-implemented without deps) ----------
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
+MAX_TOTAL_INPUT = 200 * 1024 * 1024   # bytes accepted across all files in one session
 MAX_CELL_CHARS, MAX_PDF_BYTES = 5000, 20_000_000
 class Grid(list):
     """Rows of cells plus an optional human-readable note about truncation."""
@@ -55,6 +57,10 @@ def rows_from_csv(data):
     text = data.decode("utf-8-sig", "replace")
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
+    if dialect.delimiter == ",":
+        peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
+        if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
+            dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(1_000_000)
     out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
@@ -81,6 +87,7 @@ def safe_zip(data):
     infos = z.infolist()
     if len(infos) > 5000: raise ValueError("archive has too many parts")
     if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
+    if any(i.file_size > 1024 * 1024 and i.file_size > 100 * max(i.compress_size, 1) for i in infos): raise ValueError("archive looks like a zip bomb (over 100:1 compression)")
     return z
 
 def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
@@ -130,7 +137,7 @@ def _col_index(ref):
     return idx - 1
 
 def _shared_strings(z):
-    out = []; st = {"in_t": False, "cur": [], "clen": 0}
+    out = []; st = {"in_t": False, "cur": [], "clen": 0, "clipped": False}
     def start(n, a):
         if n == "t": st["in_t"] = True
         elif n == "si": st["cur"], st["clen"] = [], 0
@@ -140,9 +147,11 @@ def _shared_strings(z):
             out.append("".join(st["cur"])[:5000])
             if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
     def chars(d):
-        if st["in_t"] and st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
+        if st["in_t"]:
+            if st["clen"] + len(d) > 5000: st["clipped"] = True
+            if st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
     stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
-    return out
+    res = Grid(out); res.clipped = st["clipped"]; return res
 
 XL_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))   # built-in date/time number formats
 def _date_style_ids(z):
@@ -192,19 +201,21 @@ def _xl_serial(v):
     return d.date().isoformat() if x == int(x) else d.strftime("%Y-%m-%d %H:%M")
 
 def _sheet_grid(z, path, ss, date_styles=frozenset()):
-    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0}
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0, "clipped": False}
     def start(n, a):
         if n == "row": st["cells"] = {}
         elif n == "c": st["ref"], st["t"], st["s"], st["buf"], st["blen"] = a.get("r"), a.get("t"), a.get("s"), None, 0
         elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []; st["blen"] = st["blen"] if n == "t" else 0
     def chars(d):
-        if st["tag"] and st["buf"] is not None and st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
+        if st["tag"] and st["buf"] is not None:
+            if st["blen"] + len(d) > 5000: st["clipped"] = True
+            if st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
     def end(n):
         if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
         if n == "c" and st["cells"] is not None and st["buf"] is not None:
             i = _col_index(st["ref"])
             if i is not None:
-                val = "".join(st["buf"])
+                val = "".join(st["buf"])[:5000]
                 if st["t"] == "s":
                     try: val = ss[int(val)]
                     except (ValueError, IndexError): val = ""
@@ -220,6 +231,7 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
             st["cells"] = None
     stream_xml(z, path, start, end, chars)
     if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    if st["clipped"]: grid.clipped = True
     return grid
 
 def tables_from_xlsx(data):
@@ -236,12 +248,14 @@ def tables_from_xlsx(data):
         if not target: continue
         out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss, ds)
     if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
+    if getattr(ss, "clipped", False) or any(getattr(g, "clipped", False) for g in out.values()):
+        for g in out.values(): g.note = (g.note + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
     return out
 
 def tables_from_docx(data):
     """Streamed (no document tree in memory), with the same row/cell caps as the other loaders."""
     z = safe_zip(data); out = {}
-    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None}
+    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None, "clipped": False}
     def start(n, a):
         if n == "tbl":
             st["depth"] += 1
@@ -254,8 +268,10 @@ def tables_from_docx(data):
         elif not st["depth"] and n == "p": st["pbuf"], st["plen"] = [], 0
     def chars(d):
         if st["cell"] is not None:
+            if st["clen"] + len(d) > MAX_CELL_CHARS: st["clipped"] = True
             if st["clen"] < MAX_CELL_CHARS: st["cell"].append(d); st["clen"] += len(d)
         elif st["pbuf"] is not None:
+            if st["plen"] + len(d) > MAX_CELL_CHARS: st["clipped"] = True
             if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
     def end(n):
         if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
@@ -269,6 +285,7 @@ def tables_from_docx(data):
             if st["depth"] == 1 and st["tbl"] is not None:
                 g = st["tbl"]
                 if st["seen"] > len(g): g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+                if st["clipped"]: g.note = (g.note + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
                 if g: out[f"table_{st['ntbl']}"] = g
                 st["tbl"] = None
             st["depth"] -= 1
@@ -282,6 +299,7 @@ def tables_from_docx(data):
     skipped = max(0, st["ntbl"] - MAX_SHEETS); extra = []
     if skipped: extra.append(f"{skipped} more table(s) were not read (limit {MAX_SHEETS}).")
     if st["pseen"] > len(st["paras"]): extra.append(f"Only the first {len(st['paras']):,} text lines were loaded (row limit {MAX_ROW_LOAD:,}).")
+    if st["clipped"]: extra.append(f"Text longer than {MAX_CELL_CHARS:,} characters was shortened.")
     out["text"] = capped([["line", "text"]] + [[str(i), p] for i, p in enumerate(st["paras"], 1)], extra=" ".join(extra))
     return out
 
@@ -291,7 +309,8 @@ def tables_from_pdf(data):
     import threading
     try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
-    timer = threading.Timer(30, p.kill); timer.start()
+    timed_out = []
+    timer = threading.Timer(30, lambda: (timed_out.append(1), p.kill())); timer.start()
     def feed():
         try: p.stdin.write(data)
         except (BrokenPipeError, OSError): pass
@@ -314,6 +333,7 @@ def tables_from_pdf(data):
         if stop: break
     extra = []
     if cut: extra.append(f"PDF text was cut after {MAX_PDF_BYTES // 1_000_000} MB.")
+    if timed_out: extra.append("pdftotext took longer than 30 s and was stopped, so the text is partial.")
     if stop: extra.append("PDF text was cut at the row limit.")
     if len(txt.strip()) == 0: extra.append("No text found. Scanned PDFs need OCR first.")
     return {"text": capped(rows, extra=" ".join(extra))}
@@ -334,9 +354,17 @@ def tables_from_json(data):
             if len(keys) >= MAX_COLS: more_keys = True; continue
             keys[k] = None
     keys = list(keys)
-    cell = lambda v: json.dumps(v)[:MAX_CELL_CHARS] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    clipped = False
+    def cell(v):
+        nonlocal clipped
+        if isinstance(v, (dict, list)): v = json.dumps(v)
+        if v is None: return ""
+        if isinstance(v, str) and len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
+        return v
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
-    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=(f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""))
+    extra = f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""
+    if clipped: extra = (extra + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=extra)
     return {"data": g}
 
 def convert(filename, data):
@@ -356,12 +384,34 @@ def num(v):
     if not s or "_" in s or len(s) > 40: return None
     if "," in s:
         if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
-        elif re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")        # 1,234 or 1,234.5
+        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")   # 1,234 or 1,234.5 (never 0-padded)
         elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
         else: s = s.replace(",", "")
     try: x = float(s)
     except ValueError: return None
     return x if math.isfinite(x) else None
+
+def num_eu(v):
+    """num() with every comma read as a decimal mark: used when the column's locale is decimal-comma."""
+    s = str(v).replace("$", "").strip()
+    if not s or "_" in s or len(s) > 40: return None
+    if "," in s:
+        if "." in s and s.rindex(".") > s.rindex(","): s = s.replace(",", "")   # a US-shaped value stays US
+        else: s = s.replace(".", "").replace(",", ".")   # 0,001 / 1,25 / 1.234,56
+    try: x = float(s)
+    except ValueError: return None
+    return x if math.isfinite(x) else None
+
+def column_decimal_comma(vals):
+    """True when a column reads its commas as decimal marks: a value has both separators with the comma last (1.234,56),
+    or a comma group that cannot be a thousands group (1,25, 1234,56, 0,001: thousands groups are 3 digits and never 0-padded).
+    Ambiguous values like 0,001 follow the column."""
+    for v in vals:
+        s = str(v).strip()
+        if "," not in s: continue
+        if "." in s and s.rindex(",") > s.rindex("."): return True
+        if re.fullmatch(r"[+-]?\d+,\d+", s) and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s): return True
+    return False
 
 def looks_like_header(row):
     """A header row is all text. A first row holding numbers is data, even when it comes first
@@ -376,27 +426,37 @@ def with_generated_header(grid, note=""):
     g.note = (note + " The first row looked like data, not column names, so the columns are named col_1, col_2, ... and that row was kept as data.").strip()
     return g
 
-def _cell(v, t):
+def _cell(v, t, decimal_comma=False):
     if str(v).strip() == "": return None
-    if t == "INTEGER": return int(_clean(v))
-    if t == "REAL": return num(v)
+    if t == "INTEGER": return int(_clean(v, decimal_comma))
+    if t == "REAL": return (num_eu if decimal_comma else num)(v)
     return v
 
 INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
-def _clean(v): return str(v).replace(",", "").replace("$", "").strip()
+def _clean(v, decimal_comma=False):
+    """Canonicalize a typed number the same way num() parses it. With decimal_comma=True every comma is a decimal mark."""
+    s = str(v).replace("$", "").strip()
+    if "," in s:
+        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")
+        elif decimal_comma: s = s.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")
+        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")
+        else: s = s.replace(",", "")
+    return s
 def infer_type(vals):
     """INTEGER (exact, 64-bit), REAL (up to 15 significant digits) or TEXT. Anything that a number type
     would change (leading zeros, more than 15 digits, beyond 64-bit) stays TEXT so the exact digits survive."""
     if not vals: return "TEXT", ""
-    c = [_clean(v) for v in vals]
+    dc = column_decimal_comma(vals)
+    c = [_clean(v, dc) for v in vals]
     if all(INT_RE.match(x) for x in c):
         if any(LEAD0_RE.match(x) for x in c): return "TEXT", "leading zeros"
         if any(len(x.lstrip("+-").lstrip("0")) > 19 for x in c): return "TEXT", "numbers larger than 64 bits"   # int() would overflow the digit cap
         if all(abs(int(x)) <= 9223372036854775807 for x in c): return "INTEGER", ""
         return "TEXT", "numbers larger than 64 bits"
-    if all(num(v) is not None for v in vals):
+    if all((num_eu if dc else num)(v) is not None for v in vals):
         if any(len(re.sub(r"\D", "", x.lower().split("e")[0]).lstrip("0")) > 15 for x in c): return "TEXT", "more digits than a decimal number can hold exactly"
-        if any("," in str(v) and "." in str(v) and str(v).rindex(",") > str(v).rindex(".") for v in vals): return "REAL", "decimal comma"
+        if dc: return "REAL", "decimal comma"
         return "REAL", ""
     return "TEXT", ""
 
@@ -409,23 +469,33 @@ def load_table(base, grid):
     if not looks_like_header(grid[0]): grid = with_generated_header(grid, note0)
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
-    body = [r + [""] * (len(cols) - len(r)) for r in grid[1:]]
-    types = []; kept = []
+    extra_cells = sum(1 for r in grid[1:] if len(r) > len(cols))
+    body = [(r + [""] * (len(cols) - len(r)))[:len(cols)] for r in grid[1:]]
+    types = []; kept = []; dcs = []
     for i in range(len(cols)):
-        t, why = infer_type([r[i] for r in body if str(r[i]).strip() != ""]); types.append(t)
+        t, why = infer_type([r[i] for r in body if str(r[i]).strip() != ""]); types.append(t); dcs.append(why == "decimal comma")
         if why: kept.append((cols[i], why))
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     for cname, why in kept[:10]:
         if why == "decimal comma": notes.append(f"Column {cname} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right.")
         else: notes.append(f'Column {cname} is kept as text to preserve its exact digits ({why}). Sums and averages need a number column.')
     if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
-    name = clean_name(base, META.keys())
+    if extra_cells: notes.append(f"{extra_cells} row(s) had more cells than the header; the extra cells were dropped.")
     with LOCK:
-        DB.execute(f'CREATE TABLE "{name}" (' + ",".join(f'"{c}" {t}' for c, t in zip(cols, types)) + ")")
+        if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")   # authoritative check, inside the lock
+        name = clean_name(base, list(META.keys()))   # dedup against the live table set, inside the lock
+        for _try in range(1000):
+            try:
+                DB.execute(f'CREATE TABLE "{name}" (' + ",".join(f'"{c}" {t}' for c, t in zip(cols, types)) + ")")
+                break
+            except sqlite3.OperationalError as e:
+                if "already exists" not in str(e): raise
+                name = clean_name(name, list(META.keys()))   # leftover table outside META: take the next suffix
+        else: raise ValueError("could not allocate a table name")
         DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})',
-            [[_cell(r[i], types[i]) for i in range(len(cols))] for r in body])
+            [[_cell(r[i], types[i], dcs[i]) for i in range(len(cols))] for r in body])
         DB.commit()
-    META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
+        META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
 
 def ingest(filename, data):
@@ -453,6 +523,19 @@ class _DSum:
         f = float(self.t)
         return f if decimal.Decimal(str(f)) == self.t else str(self.t)   # text when a float would change the shown digits
 
+class _DAvg:
+    """Exact decimal AVG: values average from their shortest-round-trip text, so avg(0.1, 0.2) = 0.15 and huge integers do not round."""
+    def __init__(self): self.t, self.n = decimal.Decimal(0), 0
+    def step(self, v):
+        if v is not None:
+            try: self.t += decimal.Decimal(str(v)); self.n += 1
+            except decimal.InvalidOperation: pass
+    def finalize(self):
+        if not self.n: return None
+        avg = self.t / self.n
+        f = float(avg)
+        return f if decimal.Decimal(str(f)) == avg else str(avg)   # text when a float would change the shown digits
+
 def run_sql(sql, params=(), limit=None):
     """Each query gets its own read-only connection with a time limit, so one slow query never blocks others."""
     sql = sql.strip().rstrip(";")
@@ -460,7 +543,8 @@ def run_sql(sql, params=(), limit=None):
     if ";" in sql or not re.match(r"(?is)^\s*(select|with)\b", sql): raise ValueError("Only a single SELECT query is allowed")
     con = sqlite3.connect(URI, uri=True, timeout=5)
     try:
-        con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth); con.create_aggregate("DSUM", 1, _DSum)
+        con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth); con.create_aggregate("DSUM", 1, _DSum); con.create_aggregate("DAVG", 1, _DAvg)
+        if hasattr(con, "setlimit"): con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 10_000_000)   # a query cannot build a string/blob over 10 MB
         deadline = time.monotonic() + QUERY_SECONDS
         con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         try:
@@ -525,7 +609,10 @@ def _ask(question, table, agg_override=None):
     wants_time = re.search(r"\b(over time|trend|monthly|per month|by month)\b", q)
     date_col = next((c for c in cols if "date" in c["name"]), None)
     if wants_time and not date_col: notes.append("No date column to group by month, so this is the overall figure.")
-    afn = "DSUM" if agg == "SUM" and measure and measure["type"] == "REAL" else agg   # exact decimal sums for money
+    afn = agg
+    if measure and measure["type"] in ("REAL", "INTEGER"):
+        if agg == "SUM" and measure["type"] == "REAL": afn = "DSUM"   # exact decimal sums for money
+        elif agg == "AVG": afn = "DAVG"   # exact decimal averages: no float rounding on big integers
     if agg == "COUNT":
         if wants_time and date_col:
             return f'SELECT substr("{date_col["name"]}",1,7) AS month, COUNT(*) AS row_count FROM {t} GROUP BY month ORDER BY month', "Number of rows per month.", notes
@@ -654,6 +741,7 @@ class H(BaseHTTPRequestHandler):
             if n < 0: raise ValueError("bad length")
             if n > MAX_UPLOAD: return self._send(413, {"error": "file too large"})
             body = self.rfile.read(n)
+            if len(body) != n: return self._send(400, {"error": "incomplete body"})   # cap is enforced on the bytes read, not only the declared length
             if u.path == "/api/upload":
                 names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)
                 return self._send(200, {"tables": names, "warnings": [f"{n}: {w}" for n in names for w in META[n]["notes"]]})
@@ -671,14 +759,36 @@ class H(BaseHTTPRequestHandler):
         except Exception as e: self._send(400, {"error": str(e)[:300] or "bad request"})
 
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"} | {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
-class Srv(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 64
+class Srv(ThreadingHTTPServer):
+    """Thread-per-connection, but capped: at most 64 requests being worked on; the rest wait in the accept queue."""
+    daemon_threads = True; request_queue_size = 64
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); self._busy = threading.BoundedSemaphore(64)
+    def process_request(self, req, addr):
+        self._busy.acquire()
+        try: super().process_request(req, addr)
+        except Exception: self._busy.release(); raise
+    def process_request_thread(self, req, addr):
+        try: super().process_request_thread(req, addr)
+        finally: self._busy.release()
 
 def main():
     global TOKEN
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        resource.setrlimit(resource.RLIMIT_AS, (min(soft, 2 * 1024**3) if soft >= 0 else 2 * 1024**3, hard))   # a runaway allocation fails the query instead of killing the process
+    except Exception: pass
     port = int(os.environ.get("PORT", "8765")); host = os.environ.get("HOST", "127.0.0.1")
     if host not in ("127.0.0.1", "localhost") and not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
     if host not in ("127.0.0.1", "localhost"): ALLOWED_HOSTS.add(host.lower())
-    for f in sys.argv[1:]: print("loaded", ingest(f, open(f, "rb").read()))
+    total = 0
+    for f in sys.argv[1:]:
+        size = os.path.getsize(f)
+        if size > MAX_INPUT: print(f"skipped {f}: larger than {MAX_INPUT // 1024 // 1024} MB"); continue   # checked before reading a byte
+        total += size
+        if total > MAX_TOTAL_INPUT: print(f"skipped {f} and the rest: total input over {MAX_TOTAL_INPUT // 1024 // 1024} MB"); break
+        print("loaded", ingest(f, open(f, "rb").read()))
     if host not in ("127.0.0.1", "localhost"):
         print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts, no rate limiting and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and do not share it between people.")
     print(f"DataLens {__version__} on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
