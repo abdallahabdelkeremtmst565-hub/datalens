@@ -82,6 +82,8 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 python3 test.py        # 31 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
+Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Upstream credits in [NOTICE.md](NOTICE.md).
