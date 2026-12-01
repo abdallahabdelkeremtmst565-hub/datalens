@@ -4,8 +4,13 @@ import json, subprocess, time, urllib.request, websocket, sys, os, base64
 port = 9333
 proc = subprocess.Popen(["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", f"--remote-debugging-port={port}", "--window-size=1200,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 srv = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "datalens.py"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample/sales.csv")], env={**os.environ, "PORT": "8791"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(2.5)
-tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json")); ws = websocket.create_connection([t for t in tabs if t["type"] == "page"][0]["webSocketDebuggerUrl"]); ws.settimeout(5)
+deadline = time.time() + 15   # slow CI runners: poll Chrome's debug port instead of a fixed sleep
+while True:
+    try: tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json")); break
+    except Exception:
+        if time.time() > deadline: raise
+        time.sleep(0.25)
+ws = websocket.create_connection([t for t in tabs if t["type"] == "page"][0]["webSocketDebuggerUrl"]); ws.settimeout(5)
 n = 0; problems = []
 def send(m, p=None):
     global n; n += 1; ws.send(json.dumps({"id": n, "method": m, "params": p or {}}))
