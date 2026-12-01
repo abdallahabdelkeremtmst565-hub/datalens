@@ -1,4 +1,4 @@
-const $=s=>document.querySelector(s),E=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);k.flat().forEach(x=>e.append(x));return e};
+const $=s=>document.querySelector(s),E=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);if(t=='input'||t=='textarea'){const n=p.placeholder||(t=='textarea'?'text area':'input');e.setAttribute('aria-label',n);e.name=n.toLowerCase().replace(/\W+/g,'_').slice(0,30)}k.flat().forEach(x=>e.append(x));return e};
 const api=(u,o)=>fetch(u,o).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
 let tables=[],cur='',tab='data',st={off:0,q:'',sort:'',dir:'asc'},last=null;
 const TABS={data:'Data',ask:'Ask',sql:'SQL',profile:'Profile',md:'Markdown',join:'Joins'};
