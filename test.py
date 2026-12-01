@@ -26,7 +26,7 @@ class T(unittest.TestCase):
         self.assertEqual(d.META[t]["cols"][1]["type"], "INTEGER")
     def test_ask_group(self):
         t = d.ingest("s.csv", b"region,amount\nA,1\nB,5\nA,3\n")[0]
-        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(d.run_sql(sql)["rows"][0], ("B", 5.0) if False else d.run_sql(sql)["rows"][0])
+        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(d.run_sql(sql)["rows"][0], ("B", 5))
         self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 4, "B": 5})
         sql, _, _n = d.ask("top 1 region by total amount", t); self.assertEqual(d.run_sql(sql)["rows"], [("B", 5.0)])
     def test_docx(self):
@@ -84,13 +84,33 @@ class T(unittest.TestCase):
     def test_ambiguity_notes(self):
         t = d.ingest("m.csv", b"region,sales,cost\nA,1,2\nB,3,4\n")[0]
         _, _, notes = d.ask("top 2 region by total margin", t); self.assertTrue(any("No number column" in n for n in notes))
-    def _xlsx(self, sheet_xml, shared=None):
+    def _xlsx(self, sheet_xml, shared=None, styles=None):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
         z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
         z.writestr("xl/worksheets/sheet1.xml", sheet_xml)
         if shared: z.writestr("xl/sharedStrings.xml", shared)
+        if styles: z.writestr("xl/styles.xml", styles)
         z.close(); return b.getvalue()
+    def test_xlsx_dates_become_iso(self):
+        styles = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/></cellXfs></styleSheet>'
+        xml = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+               '<row r="1"><c r="A1" t="inlineStr"><is><t>date</t></is></c><c r="B1" t="inlineStr"><is><t>n</t></is></c><c r="C1" t="inlineStr"><is><t>when</t></is></c></row>'
+               '<row r="2"><c r="A2" s="1"><v>46023</v></c><c r="B2"><v>5</v></c><c r="C2" s="2"><v>46023</v></c></row>'
+               '<row r="3"><c r="A3" s="1"><v>46023.5</v></c><c r="B3"><v>7</v></c><c r="C3" s="2"><v>44927</v></c></row></sheetData></worksheet>')
+        t = d.ingest("dates.xlsx", self._xlsx(xml, styles=styles))[0]
+        rows = d.run_sql(f"select * from {t}")["rows"]
+        self.assertEqual([r[0] for r in rows], ["2026-01-01", "2026-01-01 12:00"])   # built-in date format
+        self.assertEqual([r[2] for r in rows], ["2026-01-01", "2023-01-01"])   # custom dd/mm/yyyy format
+        self.assertEqual([r[1] for r in rows], [5, 7])   # plain numbers untouched
+    def test_xlsx_huge_format_code_is_fast(self):
+        import time as _t
+        evil = "[" * 1_000_000 + "m"   # quadratic-regex bait: 1 MB of brackets, no closing one
+        styles = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="' + evil + '"/></numFmts><cellXfs count="1"><xf numFmtId="164"/></cellXfs></styleSheet>'
+        xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2" s="0"><v>5</v></c></row></sheetData></worksheet>'
+        t0 = _t.time(); t = d.ingest("evil.xlsx", self._xlsx(xml, styles=styles))[0]
+        self.assertLess(_t.time() - t0, 1)
+        self.assertEqual(d.run_sql(f"select a from {t}")["rows"], [(5,)])
     def test_xlsx_empty_row_bomb_is_fast_and_bounded(self):
         import time, resource
         xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + '<row r="1"/>' * 3_000_000 + '</sheetData></worksheet>'
@@ -126,6 +146,43 @@ class T(unittest.TestCase):
         for q in ["count by region", "how many rows per region", "number of orders by region"]:
             sql, _, _n = d.ask(q, t); self.assertIn("COUNT(*)", sql, q); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 2, "B": 1}, q)
         sql, _, _n = d.ask("total amount by region", t); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 30, "B": 5})
+    def test_dsum_aggregate_is_exact(self):
+        t = d.ingest("m.csv", b"amount\n0.1\n0.2")[0]
+        self.assertEqual(d.run_sql(f'SELECT DSUM("amount") FROM {t}')["rows"][0][0], 0.3)   # plain SUM gives 0.30000000000000004
+    def test_ask_sum_uses_exact_decimals(self):
+        t = d.ingest("m.csv", b"amount\n0.1\n0.2")[0]
+        sql, _, _n = d.ask("total amount", t)
+        self.assertIn("DSUM", sql); self.assertEqual(d.run_sql(sql)["rows"][0][0], 0.3)
+    def test_decimal_comma_numbers_warn(self):
+        t = d.ingest("m.csv", 'price\n"1.234,56"\n"2.500,00"\n'.encode())[0]   # quoted, so the comma is not a field break
+        self.assertEqual(d.META[t]["cols"][0]["type"], "REAL")
+        self.assertTrue(any("decimal comma" in n for n in d.META[t]["notes"]))
+        self.assertEqual(d.run_sql(f'SELECT DSUM("price") FROM {t}')["rows"][0][0], 3734.56)
+    def test_docx_many_runs_fast(self):
+        import time
+        W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        runs = "<w:r><w:t>a</w:t></w:r>" * 400_000   # many tiny text runs: must stay linear
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        z.close(); t0 = time.time(); t = d.ingest("runs.docx", b.getvalue())[0]
+        self.assertLess(time.time() - t0, 2)
+    def test_xlsx_many_text_runs_fast(self):
+        import time
+        runs = "<t>a</t>" * 400_000
+        xml = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+               '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
+               '<row r="2"><c r="A2" t="inlineStr"><is>' + runs + '</is></c></row></sheetData></worksheet>')
+        t0 = time.time(); d.ingest("fast.xlsx", self._xlsx(xml)); self.assertLess(time.time() - t0, 2)
+    def test_docx_nested_table_then_more_cells(self):
+        W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        cell = lambda t: f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>"
+        doc = (f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p>{inner}</w:tc>{cell('b')}</w:tr>"
+               f"<w:tr>{cell('c')}{cell('d')}</w:tr></w:tbl></w:body></w:document>")
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", doc); z.close()
+        t = d.ingest("n.docx", b.getvalue())[0]
+        self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["ax", "b"])
+        self.assertEqual(d.run_sql(f"select * from {t}")["rows"], [("c", "d")])
     def test_truncated_flag_is_correct(self):
         t = d.ingest("big.csv", b"a\n" + b"1\n" * 6001)[0]
         r = d.run_sql(f"select * from {t}"); self.assertEqual(len(r["rows"]), 5000); self.assertTrue(r["truncated"])
@@ -210,6 +267,13 @@ class Precision(unittest.TestCase):
         self.assertEqual(len(d.run_sql(sql)["rows"]), 15)
         sql, _w, _n = d.ask("top 5 region by total units", t)
         self.assertIn("LIMIT 5", sql); self.assertEqual(len(d.run_sql(sql)["rows"]), 5)
+    def test_over_time_without_date_column_says_so(self):
+        t = d.ingest("nodate.csv", b"region,amount\nA,10\nB,5\n")[0]
+        sql, _w, notes = d.ask("total amount over time", t)
+        self.assertTrue(any("No date column" in n for n in notes))   # stated, not silently the grand total
+        t = d.ingest("withdate.csv", b"order_date,amount\n2026-01-01,10\n2026-02-01,5\n")[0]
+        sql, _w, notes = d.ask("total amount over time", t)
+        self.assertIn("GROUP BY month", sql); self.assertFalse(any("No date column" in n for n in notes))
     def test_markdown_truncation_is_stated(self):
         t = d.ingest("m.csv", b"a\n" + b"x\n" * 205)[0]
         text, total, shown = d.to_markdown(t); self.assertEqual((total, shown), (205, 200)); self.assertIn("first 200 of 205 rows", text)
