@@ -12,7 +12,7 @@ Most people with a spreadsheet and a question do not want to set up a database, 
 - **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
 - **Ask in English** (Vanna idea): "top 5 product by revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. Rule-based, so it is free, instant and private. It is not an LLM and says so.
 
-Extras: a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
+Extras: **Joins** (suggests joins between files that share a column), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
 
 ## Run
 
@@ -48,6 +48,8 @@ The sample data in `sample/sales.csv` is synthetic.
 - Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected, files are parsed in memory and never written to disk or executed.
 - UI renders all data with `textContent` (no HTML injection), strict CSP, `nosniff`, `no-store`, frame-deny.
 - CSV export prefixes cells starting with `= + - @` to block spreadsheet formula injection.
+- Every query runs on its own read-only connection with a time limit (`QUERY_SECONDS`, default 3), so a slow query cannot block others. `zeroblob`/`randomblob`/`load_extension` are denied.
+- Host header allow-list (DNS rebinding) and same-origin check on POST; client socket timeout; limits on columns (1000), sheets (50), tables (100).
 - Data lives in memory only and is gone when the server stops.
 
 ## Limits
@@ -58,7 +60,7 @@ The sample data in `sample/sales.csv` is synthetic.
 ## Tests
 
 ```
-python3 test.py        # 10 checks; the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 14 checks; the xlsx check needs openpyxl only to build its test file
 ```
 
 ## License
