@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
+__version__ = "0.10.0"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -21,6 +22,8 @@ META = {}  # table -> {"source": filename, "cols": [...]}
 
 # ---------- converters (idea: Microsoft markitdown, re-implemented without deps) ----------
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
+MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
+MAX_CELL_CHARS, MAX_PDF_BYTES = 5000, 20_000_000
 class Grid(list):
     """Rows of cells plus an optional human-readable note about truncation."""
     note = ""
@@ -32,35 +35,42 @@ def clean_name(s, used=()):
     while s in used: s, n = f"{base}_{n}", n + 1
     return s
 
-def capped(grid, rows_seen=None):
+def capped(grid, rows_seen=None, extra=""):
     """Enforce the row, column and total-cell caps while keeping a note."""
     if not grid: return grid
     g = Grid(); width = min(max(len(grid[0]), 1), MAX_COLS); limit = min(MAX_ROW_LOAD + 1, MAX_CELLS // width + 1)
     for i, r in enumerate(grid):
         if i >= limit: break
         g.append(r[:MAX_COLS])
-    total = rows_seen if rows_seen is not None else len(grid)
-    if len(g) < total: g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
-    if len(grid[0]) > MAX_COLS: g.note += f" Only the first {MAX_COLS} columns were loaded."
+    total = rows_seen if rows_seen is not None else len(grid); nn = []
+    if len(grid[0]) > MAX_COLS or any(len(r) > MAX_COLS for r in grid[:limit]): nn.append(f"Only the first {MAX_COLS} columns were loaded.")
+    if len(g) < total: nn.append(f"Only the first {len(g) - 1:,} of {total - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if extra: nn.append(extra)
+    g.note = " ".join(nn)
     return g
 
 def rows_from_csv(data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     old = csv.field_size_limit(1_000_000)
-    out = Grid(); seen = 0; width = None
+    out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
+            if len(r) > MAX_COLS: wide = True
             if width is None: width = min(len(r), MAX_COLS) or 1
-            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width): out.append([c[:5000] for c in r[:MAX_COLS]])
+            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
+                if any(len(c) > MAX_CELL_CHARS for c in r[:MAX_COLS]): clipped = True
+                out.append([c[:MAX_CELL_CHARS] for c in r[:MAX_COLS]])
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
     nn = []
-    if out and len(out[0]) >= MAX_COLS: nn.append(f"Only the first {MAX_COLS} columns were loaded.")
-    if len(out) < seen: nn.append(f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if wide: nn.append(f"Only the first {MAX_COLS} columns were loaded.")
+    if len(out) < seen: nn.append(f"Only the first {len(out) - 1:,} of {seen - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if clipped: nn.append(f"Cells longer than {MAX_CELL_CHARS:,} characters were shortened.")
     out.note = " ".join(nn)
     return out
 
@@ -165,55 +175,83 @@ def tables_from_xlsx(data):
     wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
     rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    skipped = 0
     for n_sheet, sh in enumerate(wb.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet")):
-        if n_sheet >= MAX_SHEETS: break
+        if n_sheet >= MAX_SHEETS: skipped += 1; continue
         target = (rel.get(sh.get(rid)) or "").lstrip("/")
         if not target: continue
         out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
+    if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
     return out
 
 def tables_from_docx(data):
     z = safe_zip(data)
     W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     root = safe_xml(_read_part(z, "word/document.xml")); out = {}
+    skipped = 0
     for i, tbl in enumerate(root.iter(W + "tbl"), 1):
-        if i > MAX_SHEETS: break
+        if i > MAX_SHEETS: skipped += 1; continue
         grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
         if grid: out[f"table_{i}"] = grid
     paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
-    out["text"] = capped([["line", "text"]] + [[str(i), p[:5000]] for i, p in enumerate(paras, 1) if p.strip()])
+    out["text"] = capped([["line", "text"]] + [[str(i), p[:MAX_CELL_CHARS]] for i, p in enumerate(paras, 1) if p.strip()], extra=(f"{skipped} more table(s) were not read (limit {MAX_SHEETS})." if skipped else ""))
     return out
 
 def tables_from_pdf(data):
-    try: txt = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
-    except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed, or the file is not a readable PDF")
-    rows = [["page", "line", "text"]]
-    for p, page in enumerate(txt.split("\f"), 1):
+    """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
+    import threading
+    try: p = subprocess.Popen(["pdftotext", "-layout", "-", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
+    timer = threading.Timer(30, p.kill); timer.start()
+    def feed():
+        try: p.stdin.write(data)
+        except (BrokenPipeError, OSError): pass
+        finally:
+            try: p.stdin.close()
+            except OSError: pass
+    feeder = threading.Thread(target=feed, daemon=True); feeder.start()
+    raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
+    if cut: p.kill()
+    p.wait(); timer.cancel()
+    if p.returncode not in (0, None) and not cut and not raw: raise ValueError("could not read this PDF (is it encrypted or damaged?)")
+    txt = raw[:MAX_PDF_BYTES].decode("utf-8", "replace")
+    rows = [["page", "line", "text"]]; clipped = False; stop = False
+    for pg, page in enumerate(txt.split("\f"), 1):
         for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1):
-            rows.append([str(p), str(n), line.strip()[:5000]])
-            if len(rows) > MAX_ROW_LOAD: break
-    return {"text": capped(rows)}
+            if len(line.strip()) > MAX_CELL_CHARS: clipped = True
+            rows.append([str(pg), str(n), line.strip()[:MAX_CELL_CHARS]])
+            if len(rows) > MAX_ROW_LOAD + 1: stop = True; break
+        if stop: break
+    extra = []
+    if cut: extra.append(f"PDF text was cut after {MAX_PDF_BYTES // 1_000_000} MB.")
+    if stop: extra.append("PDF text was cut at the row limit.")
+    if len(txt.strip()) == 0: extra.append("No text found. Scanned PDFs need OCR first.")
+    return {"text": capped(rows, extra=" ".join(extra))}
 
 def tables_from_json(data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     try: obj = json.loads(data.decode("utf-8-sig"))
     except RecursionError: raise ValueError("JSON nested too deeply")
     if isinstance(obj, dict):
         lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
         obj = lists[0] if lists else [obj]
     if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)): raise ValueError("JSON must be a list of objects")
-    keys = {}                                  # dict keeps order, O(1) membership
+    keys = {}; more_keys = False               # dict keeps order, O(1) membership
     for r in obj[:MAX_ROW_LOAD + 1]:
         if not isinstance(r, dict): continue
         for k in r:
-            if len(keys) >= MAX_COLS: break
-            keys.setdefault(k, None)
+            if k in keys: continue
+            if len(keys) >= MAX_COLS: more_keys = True; continue
+            keys[k] = None
     keys = list(keys)
-    cell = lambda v: json.dumps(v)[:5000] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    cell = lambda v: json.dumps(v)[:MAX_CELL_CHARS] if isinstance(v, (dict, list)) else ("" if v is None else v)
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
-    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1)
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=(f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""))
     return {"data": g}
 
 def convert(filename, data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     ext = os.path.splitext(filename.lower())[1]
     if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
     if ext == ".xlsx": return tables_from_xlsx(data)
@@ -382,7 +420,7 @@ def _read(name):
     with open(os.path.join(HERE, name), "rb") as f: return f.read()
 
 class H(BaseHTTPRequestHandler):
-    server_version = "DataLens"
+    server_version = "DataLens/" + __version__
     timeout = 15   # drop slow/stalled clients
     def log_message(self, *a): pass
     def _send(self, code, body, ctype="application/json", extra=None):
@@ -462,6 +500,6 @@ def main():
     if host not in ("127.0.0.1", "localhost") and not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
     if host not in ("127.0.0.1", "localhost"): ALLOWED_HOSTS.add(host.lower())
     for f in sys.argv[1:]: print("loaded", ingest(f, open(f, "rb").read()))
-    print(f"DataLens on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
+    print(f"DataLens {__version__} on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
     Srv((host, port), H).serve_forever()
 if __name__ == "__main__": main()
