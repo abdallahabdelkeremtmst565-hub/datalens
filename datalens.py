@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.1"
+__version__ = "0.19.2"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -646,7 +646,7 @@ def profile(table):
     out = []
     for c in META[table]["cols"]:
         n = f'"{c["name"]}"'
-        r = run_sql(f'SELECT COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), ROUND(AVG({n}),2)' if c["type"] != "TEXT" else "") + f' FROM "{table}"')["rows"][0]
+        r = run_sql(f'SELECT COUNT({n}), COUNT(*)-COUNT({n}), COUNT(DISTINCT {n})' + (f', MIN({n}), MAX({n}), DAVG({n})' if c["type"] != "TEXT" else "") + f' FROM "{table}"')["rows"][0]
         d = {"name": c["name"], "type": c["type"], "filled": r[0], "missing": r[1], "distinct": r[2]}
         if c["type"] != "TEXT": d.update(min=r[3], max=r[4], avg=r[5])
         else: d["top"] = run_sql(f'SELECT {n}, COUNT(*) FROM "{table}" WHERE {n} IS NOT NULL GROUP BY {n} ORDER BY 2 DESC LIMIT 3')["rows"]
@@ -739,12 +739,20 @@ class H(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0: raise ValueError("bad length")
-            if n > MAX_UPLOAD: return self._send(413, {"error": "file too large"})
-            body = self.rfile.read(n)
-            if len(body) != n: return self._send(400, {"error": "incomplete body"})   # cap is enforced on the bytes read, not only the declared length
-            if u.path == "/api/upload":
-                names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)
-                return self._send(200, {"tables": names, "warnings": [f"{n}: {w}" for n in names for w in META[n]["notes"]]})
+            if n > MAX_UPLOAD:
+                self.close_connection = True   # the unread body must not poison the next request on this connection
+                return self._send(413, {"error": "file too large"}, extra={"Connection": "close"})
+            if u.path == "/api/upload" and not self.server._uploads.acquire(blocking=False):
+                self.close_connection = True
+                return self._send(503, {"error": "too many uploads in progress; retry in a few seconds"}, extra={"Retry-After": "2", "Connection": "close"})
+            try:
+                body = self.rfile.read(n)
+                if len(body) != n: return self._send(400, {"error": "incomplete body"})   # cap is enforced on the bytes read, not only the declared length
+                if u.path == "/api/upload":
+                    names = ingest(unquote(self.headers.get("X-Filename", "upload.csv")), body)
+                    return self._send(200, {"tables": names, "warnings": [f"{n}: {w}" for n in names for w in META[n]["notes"]]})
+            finally:
+                if u.path == "/api/upload": self.server._uploads.release()
             req = json.loads(body or b"{}")
             if u.path == "/api/sql": return self._send(200, run_sql(req.get("sql", "")))
             if u.path == "/api/ask":
@@ -761,9 +769,9 @@ class H(BaseHTTPRequestHandler):
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"} | {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
 class Srv(ThreadingHTTPServer):
     """Thread-per-connection, but capped: at most 64 requests being worked on; the rest wait in the accept queue."""
-    daemon_threads = True; request_queue_size = 64
+    daemon_threads = True; request_queue_size = 256   # pending connections wait here instead of being refused
     def __init__(self, *a, **k):
-        super().__init__(*a, **k); self._busy = threading.BoundedSemaphore(64)
+        super().__init__(*a, **k); self._busy = threading.BoundedSemaphore(64); self._uploads = threading.BoundedSemaphore(3)   # at most 3 uploads parsed at once: 3 x MAX_UPLOAD of RAM
     def process_request(self, req, addr):
         self._busy.acquire()
         try: super().process_request(req, addr)
