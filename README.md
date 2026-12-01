@@ -21,7 +21,7 @@ python3 datalens.py sample/sales.csv        # Python 3.9+, no dependencies
 # open http://127.0.0.1:8765
 ```
 
-PDF text needs the `pdftotext` tool (poppler) on your PATH. Everything else is pure standard library.
+**PDF needs poppler.** PDF text is read with the `pdftotext` program: install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it PDF uploads give a clear error and everything else works. Everything else is pure standard library. Version: `python3 datalens.py` prints it at start-up and in the `Server` header.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -70,7 +70,7 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 
 ## Limits
 
-- Files are cut at 200,000 rows and 1,000 columns. The UI shows a warning when that happens.
+- Files are cut at 200,000 rows, 2,000,000 cells and 1,000 columns, cells at 5,000 characters, and inputs over 50 MB are refused. Every cut shows a yellow warning (nothing is cut silently).
 - When a plain-English question is ambiguous (several matching columns, or no match), the answer shows a yellow "Check:" note saying which column it picked. Read the SQL before trusting the number.
 
 - Plain-English questions cover aggregates, grouped counts ("count by region"), top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
@@ -79,10 +79,12 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 ## Tests
 
 ```
-python3 test.py        # 31 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 37 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
+
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9, 3.10 and 3.12 with poppler installed so the PDF tests run there too.
 
 ## License
 
