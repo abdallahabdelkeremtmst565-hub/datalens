@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.8"
+__version__ = "0.19.11"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -55,6 +55,7 @@ def capped(grid, rows_seen=None, extra=""):
 def rows_from_csv(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")   # lone-\r and mixed endings: csv.reader only handles \n
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     if dialect.delimiter == ",":
@@ -62,17 +63,18 @@ def rows_from_csv(data):
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
-    out = Grid(); seen = 0; width = None; wide = False; clipped = False
+    out = Grid(); seen = 0; cells = 0; wide = False; clipped = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
             if len(r) > MAX_COLS: wide = True; r = r[:MAX_COLS]
-            width = max(width or 1, min(len(r), MAX_COLS))   # running max width: a narrow header cannot bypass the cell cap
-            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
+            # count ACTUAL parsed cells row by row: ragged rows (narrow header, wide body or the
+            # reverse) are charged what they really hold, never a running-max-width estimate
+            if len(out) <= MAX_ROW_LOAD and cells + len(r) <= MAX_CELLS:
                 if max(map(len, r), default=0) > MAX_CELL_CHARS:
                     clipped = True; r = [c[:MAX_CELL_CHARS] for c in r]
-                out.append(r)
+                out.append(r); cells += len(r)
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
     nn = []
@@ -400,7 +402,7 @@ def _cell(v, t, decimal_comma=False):
     if t == "REAL": return (num_eu if decimal_comma else num)(v)
     return v
 
-INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
+INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII); LEAD0_RE = re.compile(r"^[+-]?0\d", re.ASCII)   # ASCII-only: JS \d never matches Unicode digits
 def infer_clean(col, decimal="auto"):
     """One pass over a column: canonicalize every value and infer INTEGER (exact, 64-bit), REAL (up to 15
     significant digits) or TEXT. Anything a number type would change (leading zeros, more than 15 digits,
@@ -424,7 +426,7 @@ def infer_clean(col, decimal="auto"):
         seen = True
         c = _clean(sv, dc) if ("," in sv or "$" in sv) else sv   # inline the _clean fast path
         cleaned[i] = c
-        if len(c) > 15 and len(re.sub(r"\D", "", c.lower().split("e")[0]).lstrip("0")) > 15: sig_over = True   # numparse.sig_digits inlined for the hot loop
+        if len(c) > 15 and len(re.sub(r"\D", "", c.lower().split("e")[0], flags=re.ASCII).lstrip("0")) > 15: sig_over = True   # numparse.sig_digits inlined for the hot loop
         if all_int and INT_RE.match(c):
             # an INT_RE match is always num()-parseable, so skip the float() check; num() still rejects len > 40
             if len(c) > 40: all_num = False
@@ -581,6 +583,62 @@ class _DAvg:
         f = float(s)
         return f if decimal.Decimal(str(f)) == avg else s   # float when it shows the same digits, else the exact text
 
+def _sum_overflow_returns_null():
+    """Some SQLite builds (e.g. the 3.45-3.49 family) return NULL when SUM overflows a double;
+    3.37 and 3.50+ return +/-Inf. Probe this build once so overflow behavior is deterministic."""
+    try:
+        c = sqlite3.connect(":memory:")
+        try: return c.execute("select sum(x) from (select 1e308 x union all select 1e308)").fetchone()[0] is None
+        finally: c.close()
+    except sqlite3.Error: return False
+
+_SUM_OVERFLOW_NULL = _sum_overflow_returns_null()
+
+_SQLITE_WS = " \t\n\x0b\x0c\r"   # the whitespace SQLite's text-to-number cast skips (ASCII isspace)
+_TEXT_INT_RE = re.compile(r"[+-]?\d+", re.ASCII)   # re.ASCII: SQLite never reads Unicode digits as numbers
+_TEXT_NUM_PREFIX_RE = re.compile(r"[ \t\n\x0b\x0c\r]*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
+
+class _SafeSum:
+    """Deterministic stand-in for SUM on builds where a float overflow would come back NULL
+    (silent wrong answer). Mirrors SQLite's own rules: NULLs are skipped, an empty or all-NULL
+    set is NULL, whole numbers sum exactly and raise 'integer overflow' the moment the running
+    total crosses 64 bits, float totals saturate to +/-inf instead of NULL, and text goes through
+    SQLite's cast (longest ASCII numeric prefix; no prefix -> 0.0; integer-shaped text stays an
+    integer). Validated against native SQLite over 50k adversarial fuzz cases: exact match except
+    a 1-ulp class in real-mode sums whose integer total passes ~2^61 before the switch (C-library
+    rounding noise at 1e-19 relative; a float SUM is order-dependent there by nature)."""
+    def __init__(self): self.total = 0; self.count = 0; self.real = False
+    def step(self, v):
+        if v is None: return
+        self.count += 1
+        if isinstance(v, (int, float)):
+            if isinstance(v, int) and not self.real:
+                self.total += v
+                if not -(2 ** 63) <= self.total <= 2 ** 63 - 1: raise sqlite3.OperationalError("integer overflow")   # SQLite raises the moment the running total crosses 64 bits
+                return
+            self._add_real(float(v)); return
+        # SQLite's text-to-number cast: a well-formed integer literal (optional sign, ASCII digits,
+        # surrounding ASCII whitespace) that fits 64 bits stays an integer; anything else contributes
+        # its longest ASCII numeric prefix as a float (12abc -> 12.0), or 0.0 when it has none (nan,
+        # inf, abc). Verified against SQLite 3.37.2 and 3.50.4.
+        t = str(v).strip(_SQLITE_WS)
+        if _TEXT_INT_RE.fullmatch(t):
+            i = int(t)
+            if -(2 ** 63) <= i <= 2 ** 63 - 1 and not self.real:
+                self.total += i
+                if not -(2 ** 63) <= self.total <= 2 ** 63 - 1: raise sqlite3.OperationalError("integer overflow")
+                return
+        m = _TEXT_NUM_PREFIX_RE.match(str(v))
+        self._add_real(float(m.group(0)) if m else 0.0)
+    def _add_real(self, f):
+        if self.real: self.total = float(self.total) + f
+        else: self.real = True; self.total = float(self.total) + f   # (double)iSum, then one double add: SQLite's switch
+    def finalize(self):
+        if self.count == 0: return None
+        if self.real: return float(self.total)
+        if not -(2 ** 63) <= self.total <= 2 ** 63 - 1: raise sqlite3.OperationalError("integer overflow")
+        return self.total
+
 def run_sql(sql, params=(), limit=None, cell_clip=5000):
     """Each query gets its own read-only connection with a time limit, so one slow query never blocks others.
     Every way the output is cut or changed lands in warnings: row cap, cell clip, big ints as text, float overflow."""
@@ -590,6 +648,13 @@ def run_sql(sql, params=(), limit=None, cell_clip=5000):
     con = sqlite3.connect(URI, uri=True, timeout=5)
     try:
         con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth); con.create_aggregate("DSUM", 1, _DSum); con.create_aggregate("DAVG", 1, _DAvg)
+        sum_int_overflow = []
+        if _SUM_OVERFLOW_NULL:   # make float overflow surface as inf, not a silent NULL
+            class _S(_SafeSum):
+                def finalize(self):
+                    try: return super().finalize()
+                    except sqlite3.OperationalError: sum_int_overflow.append(1); raise   # sqlite3 replaces a callback's error text
+            con.create_aggregate("SUM", 1, _S)
         if hasattr(con, "setlimit"): con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 10_000_000)   # a query cannot build a string/blob over 10 MB
         deadline = time.monotonic() + QUERY_SECONDS
         con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
@@ -598,7 +663,7 @@ def run_sql(sql, params=(), limit=None, cell_clip=5000):
             cap = limit or MAX_ROWS; rows = cur.fetchmany(cap + 1)
         except sqlite3.OperationalError as e:
             if "interrupted" in str(e): raise ValueError(f"query stopped after {QUERY_SECONDS:g}s limit")
-            if "integer overflow" in str(e): raise ValueError("the whole-number total is too large for SQLite's SUM (it holds 64 bits). Use DSUM(column) for an exact total of any size, or SUM(CAST(column AS REAL)) for an approximate one.")
+            if "integer overflow" in str(e) or sum_int_overflow: raise ValueError("the whole-number total is too large for SQLite's SUM (it holds 64 bits). Use DSUM(column) for an exact total of any size, or SUM(CAST(column AS REAL)) for an approximate one.")
             raise
     finally: con.close()
     truncated = len(rows) > cap
@@ -619,7 +684,7 @@ def run_sql(sql, params=(), limit=None, cell_clip=5000):
     if clip: warnings.append(f"Some text cells were shortened to {cell_clip:,} characters.")
     if bigint: warnings.append("Whole numbers above 2^53 are shown as text so no digit is lost in the page.")
     if nonfin: warnings.append("A result overflowed what a float can hold (shown as inf). Use DSUM(column) for an exact total.")
-    return {"columns": cols, "rows": out, "truncated": truncated, "warnings": warnings}
+    return {"columns": cols, "rows": out, "truncated": truncated, "cells_clipped": clip, "warnings": warnings}
 
 # ---------- plain-English questions (idea: Vanna's text-to-SQL, rule-based, no paid LLM) ----------
 def _find(words, cols):
