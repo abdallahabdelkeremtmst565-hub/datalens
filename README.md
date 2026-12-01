@@ -19,7 +19,7 @@ Headers in any alphabet are kept as written (Arabic, accented Latin, CJK...). If
 ## Run
 
 ```
-python3 datalens.py sample/sales.csv        # Python 3.9+, no dependencies
+python3 datalens.py sample/sales.csv        # Python 3.10+, no dependencies
 python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins tab links them on region
 # open http://127.0.0.1:8765
 ```
@@ -56,10 +56,10 @@ The sample data in `sample/sales.csv` is synthetic.
 ## Security notes
 
 - SQL: one `SELECT`/`WITH` only, enforced by `sqlite3.set_authorizer` (no writes, `ATTACH`, `PRAGMA` or extensions), plus a 5,000 row cap on screen. When a result is cut, the UI says so; Export CSV always exports the full table.
-- Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected (any encoding). Files are parsed in memory and fed to `pdftotext` through a pipe, so DataLens itself writes no upload to disk. Nothing is executed.
+- Uploads: size cap enforced on the declared Content-Length and on the bytes actually read, 200 MB total / 50 MB per-part uncompressed caps for Office files (plus 5,000 parts and a 100:1 compression-ratio cap), XML with DTD/entities rejected (any encoding). Files are parsed in memory and fed to `pdftotext` through a pipe, so DataLens itself writes no upload to disk. Nothing is executed.
 - UI renders all data with `textContent` (no HTML injection), strict CSP (`script-src 'self'; style-src 'self'`, no inline script or style), `nosniff`, `no-store`, frame-deny.
 - CSV export prefixes cells starting with `= + - @` to block spreadsheet formula injection.
-- Every query runs on its own read-only connection with a time limit (`QUERY_SECONDS`, default 3), so a slow query cannot block others. `zeroblob`/`randomblob`/`load_extension` are denied.
+- Every query runs on its own read-only connection with a time limit (`QUERY_SECONDS`, default 3), so a slow query cannot block others. `zeroblob`/`randomblob`/`load_extension` are denied. The server also caps its own address space at 2 GB (a runaway allocation fails the query instead of killing the process), caps query-built strings at 10 MB on Python 3.11+, and works on at most 64 requests at once.
 - Host header allow-list (DNS rebinding) and same-origin check on POST; client socket timeout; limits on columns (1000), sheets (50), tables (100).
 - Data lives in memory only and is gone when the server stops.
 
@@ -100,12 +100,12 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 ## Tests
 
 ```
-python3 test.py        # 61 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 70 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
 
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9, 3.10, 3.12 and 3.13 with poppler installed so the PDF tests run there too, and a separate job runs the browser end-to-end test in headless Chrome.
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed so the PDF tests run there too, and a separate job runs the browser end-to-end test in headless Chrome.
 
 ## License
 
