@@ -52,9 +52,9 @@ The sample data in `sample/sales.csv` is synthetic.
 
 ## Security notes
 
-- SQL: one `SELECT`/`WITH` only, enforced by `sqlite3.set_authorizer` (no writes, `ATTACH`, `PRAGMA` or extensions), plus a 5,000 row cap.
+- SQL: one `SELECT`/`WITH` only, enforced by `sqlite3.set_authorizer` (no writes, `ATTACH`, `PRAGMA` or extensions), plus a 5,000 row cap on screen. When a result is cut, the UI says so; Export CSV always exports the full table.
 - Uploads: size cap, 100 MB uncompressed cap for Office files, XML with DTD/entities rejected (any encoding). Files are parsed in memory and fed to `pdftotext` through a pipe, so DataLens itself writes no upload to disk. Nothing is executed.
-- UI renders all data with `textContent` (no HTML injection), strict CSP, `nosniff`, `no-store`, frame-deny.
+- UI renders all data with `textContent` (no HTML injection), strict CSP (`script-src 'self'; style-src 'self'`, no inline script or style), `nosniff`, `no-store`, frame-deny.
 - CSV export prefixes cells starting with `= + - @` to block spreadsheet formula injection.
 - Every query runs on its own read-only connection with a time limit (`QUERY_SECONDS`, default 3), so a slow query cannot block others. `zeroblob`/`randomblob`/`load_extension` are denied.
 - Host header allow-list (DNS rebinding) and same-origin check on POST; client socket timeout; limits on columns (1000), sheets (50), tables (100).
@@ -64,18 +64,22 @@ The sample data in `sample/sales.csv` is synthetic.
 
 The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to another address, a token is required, but the token and your data cross the network unencrypted. Put it behind an HTTPS reverse proxy (Caddy, nginx) or an SSH tunnel, and set `ALLOWED_HOSTS` to the hostname you use.
 
+### Remote instances: what is not there
+
+DataLens is a single-user tool. There is **no rate limiting, no accounts and no per-user isolation**: everyone who has the token sees and can overwrite the same in-memory tables, and one shared token is the only gate. Do not host it as a multi-user service. If you expose it, put it behind a proxy that rate-limits and handles HTTPS.
+
 ## Limits
 
 - Files are cut at 200,000 rows and 1,000 columns. The UI shows a warning when that happens.
 - When a plain-English question is ambiguous (several matching columns, or no match), the answer shows a yellow "Check:" note saying which column it picked. Read the SQL before trusting the number.
 
-- Plain-English questions cover aggregates, top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
+- Plain-English questions cover aggregates, grouped counts ("count by region"), top/bottom N, per-month trends and counts. Anything harder: use the SQL tab.
 - Scanned PDFs need OCR first. Tables inside PDFs are read as text lines, not as tables.
 
 ## Tests
 
 ```
-python3 test.py        # 22 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 31 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 ## License
