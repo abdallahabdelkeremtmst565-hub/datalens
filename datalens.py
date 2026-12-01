@@ -2,7 +2,7 @@
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.9+). See README for upstream credits."""
-import csv, io, json, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
+import csv, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,85 +20,177 @@ LOCK = threading.Lock()
 META = {}  # table -> {"source": filename, "cols": [...]}
 
 # ---------- converters (idea: Microsoft markitdown, re-implemented without deps) ----------
+MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
+class Grid(list):
+    """Rows of cells plus an optional human-readable note about truncation."""
+    note = ""
+
 def clean_name(s, used=()):
-    s = re.sub(r"[^0-9a-zA-Z_]+", "_", str(s).strip()).strip("_").lower() or "col"
+    s = re.sub(r"[^0-9a-zA-Z_]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
     if s[0].isdigit(): s = "c_" + s
     base, n = s, 2
     while s in used: s, n = f"{base}_{n}", n + 1
     return s
 
+def capped(grid, rows_seen=None):
+    """Enforce the row, column and total-cell caps while keeping a note."""
+    if not grid: return grid
+    g = Grid(); width = min(max(len(grid[0]), 1), MAX_COLS); limit = min(MAX_ROW_LOAD + 1, MAX_CELLS // width + 1)
+    for i, r in enumerate(grid):
+        if i >= limit: break
+        g.append(r[:MAX_COLS])
+    total = rows_seen if rows_seen is not None else len(grid)
+    if len(g) < total: g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    if len(grid[0]) > MAX_COLS: g.note += f" Only the first {MAX_COLS} columns were loaded."
+    return g
+
 def rows_from_csv(data):
     text = data.decode("utf-8-sig", "replace")
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
-    return [r for r in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in r)]
+    old = csv.field_size_limit(1_000_000)
+    out = Grid(); seen = 0; width = None
+    try:
+        for r in csv.reader(io.StringIO(text), dialect):
+            if not any(c.strip() for c in r): continue
+            seen += 1
+            if width is None: width = min(len(r), MAX_COLS) or 1
+            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width): out.append([c[:5000] for c in r[:MAX_COLS]])
+    except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
+    finally: csv.field_size_limit(old)
+    if out and len(out[0]) >= MAX_COLS: out.note += f" Only the first {MAX_COLS} columns were loaded."
+    if len(out) < seen: out.note += f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    return out
 
 def safe_zip(data):
     z = zipfile.ZipFile(io.BytesIO(data))
-    if sum(i.file_size for i in z.infolist()) > 100 * 1024 * 1024: raise ValueError("archive expands to more than 100 MB")
+    infos = z.infolist()
+    if len(infos) > 5000: raise ValueError("archive has too many parts")
+    if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
     return z
+
+def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
+def _read_part(z, name, cap=PART_CAP):
+    try: raw = z.open(name).read(cap + 1)
+    except KeyError: raise ValueError(f"file is missing the part {name}")
+    if len(raw) > cap: raise ValueError("part too large")
+    return raw
 def safe_xml(raw):
-    """Parse XML but refuse any DOCTYPE/entity, in any encoding."""
+    """Parse small XML but refuse any DOCTYPE/entity, in any encoding."""
     if not (raw.startswith(b"<") or raw.startswith(b"\xef\xbb\xbf<")): raise ValueError("unsupported XML encoding")
-    def no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
     from xml.parsers import expat
-    p = expat.ParserCreate(); p.StartDoctypeDeclHandler = no_dtd; p.EntityDeclHandler = no_dtd
+    p = expat.ParserCreate(); p.StartDoctypeDeclHandler = _no_dtd; p.EntityDeclHandler = _no_dtd
     try: p.Parse(raw, True); return ET.fromstring(raw)
     except (expat.ExpatError, ET.ParseError) as e: raise ValueError("bad XML: " + str(e)[:100])
 
-def _x(tag): return "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}" + tag
+class _Stop(Exception): pass
+def stream_xml(z, name, start, end, chars):
+    """Feed a zip part to expat in chunks (no tree in memory); DOCTYPE/entities refused; byte-capped."""
+    from xml.parsers import expat
+    p = expat.ParserCreate(namespace_separator="}"); p.StartDoctypeDeclHandler = _no_dtd; p.EntityDeclHandler = _no_dtd
+    loc = lambda n: n.rsplit("}", 1)[-1]
+    p.StartElementHandler = lambda n, a: start(loc(n), a); p.EndElementHandler = lambda n: end(loc(n)); p.CharacterDataHandler = chars
+    try: f = z.open(name)
+    except KeyError: raise ValueError(f"file is missing the part {name}")
+    fed = 0; first = True
+    try:
+        while True:
+            chunk = f.read(65536)
+            if not chunk: break
+            if first:
+                if not (chunk.startswith(b"<") or chunk.startswith(b"\xef\xbb\xbf<")): raise ValueError("unsupported XML encoding")
+                first = False
+            fed += len(chunk)
+            if fed > PART_CAP: raise ValueError("part too large")
+            p.Parse(chunk, False)
+        p.Parse(b"", True)
+    except _Stop: pass
+    except expat.ExpatError as e: raise ValueError("bad XML: " + str(e)[:100])
+
+def _col_index(ref):
+    m = re.match(r"([A-Z]{1,3})\d*$", ref or "")
+    if not m: return None
+    idx = 0
+    for ch in m.group(1): idx = idx * 26 + ord(ch) - 64
+    if idx > MAX_COLS: raise ValueError(f"sheet has more than {MAX_COLS} columns")
+    return idx - 1
+
+def _shared_strings(z):
+    out = []; st = {"in_t": False, "cur": []}
+    def start(n, a):
+        if n == "t": st["in_t"] = True
+        elif n == "si": st["cur"] = []
+    def end(n):
+        if n == "t": st["in_t"] = False
+        elif n == "si":
+            out.append("".join(st["cur"])[:5000])
+            if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
+    def chars(d):
+        if st["in_t"] and sum(map(len, st["cur"])) < 5000: st["cur"].append(d)
+    stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
+    return out
+
+def _sheet_grid(z, path, ss):
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "buf": None, "tag": None, "seen": 0, "width": 0}
+    def start(n, a):
+        if n == "row": st["cells"] = {}
+        elif n == "c": st["ref"], st["t"], st["buf"] = a.get("r"), a.get("t"), None
+        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []
+    def chars(d):
+        if st["tag"] and st["buf"] is not None and sum(map(len, st["buf"])) < 5000: st["buf"].append(d)
+    def end(n):
+        if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
+        if n == "c" and st["cells"] is not None and st["buf"] is not None:
+            i = _col_index(st["ref"])
+            if i is not None:
+                val = "".join(st["buf"])
+                if st["t"] == "s":
+                    try: val = ss[int(val)]
+                    except (ValueError, IndexError): val = ""
+                if val != "": st["cells"][i] = val
+        elif n == "row" and st["cells"]:
+            st["seen"] += 1; width = max(st["cells"]) + 1; st["width"] = max(st["width"], width)
+            if len(grid) <= MAX_ROW_LOAD and (len(grid) + 1) * max(st["width"], 1) <= MAX_CELLS: grid.append([st["cells"].get(k, "") for k in range(width)])
+            elif st["seen"] > MAX_ROW_LOAD + 50: raise _Stop()
+            st["cells"] = None
+    stream_xml(z, path, start, end, chars)
+    if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    return grid
+
 def tables_from_xlsx(data):
     z = safe_zip(data); out = {}
-    ss = []
-    if "xl/sharedStrings.xml" in z.namelist():
-        for si in safe_xml(z.read("xl/sharedStrings.xml")).iter(_x("si")):
-            ss.append("".join(t.text or "" for t in si.iter(_x("t"))))
-    wb = safe_xml(z.read("xl/workbook.xml"))
-    rel = {r.get("Id"): r.get("Target") for r in safe_xml(z.read("xl/_rels/workbook.xml.rels"))}
+    ss = _shared_strings(z) if "xl/sharedStrings.xml" in z.namelist() else []
+    wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
+    rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-    for n_sheet, sh in enumerate(wb.iter(_x("sheet"))):
+    for n_sheet, sh in enumerate(wb.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet")):
         if n_sheet >= MAX_SHEETS: break
-        target = rel[sh.get(rid)].lstrip("/")
-        path = target if target.startswith("xl/") else "xl/" + target
-        grid = []
-        for row in safe_xml(z.read(path)).iter(_x("row")):
-            cells = {}
-            for c in row.iter(_x("c")):
-                m = re.match(r"[A-Z]{1,4}", c.get("r") or "")
-                if not m: continue
-                col = m.group(0)
-                idx = 0
-                for ch in col[:4]: idx = idx * 26 + ord(ch) - 64
-                if len(col) > 3 or idx > MAX_COLS: raise ValueError(f"sheet has more than {MAX_COLS} columns")
-                v = c.find(_x("v")); t = c.get("t")
-                if t == "inlineStr": val = "".join(x.text or "" for x in c.iter(_x("t")))
-                elif v is None: continue
-                elif t == "s": val = ss[int(v.text)]
-                else: val = v.text
-                cells[idx - 1] = val
-            if len(grid) >= 200001: break
-            if cells: grid.append([cells.get(i, "") for i in range(max(cells) + 1)])
-        out[sh.get("name")] = grid
+        target = (rel.get(sh.get(rid)) or "").lstrip("/")
+        if not target: continue
+        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
     return out
 
 def tables_from_docx(data):
     z = safe_zip(data)
     W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    root = safe_xml(z.read("word/document.xml")); out = {}
+    root = safe_xml(_read_part(z, "word/document.xml")); out = {}
     for i, tbl in enumerate(root.iter(W + "tbl"), 1):
-        grid = [["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")]
+        if i > MAX_SHEETS: break
+        grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
         if grid: out[f"table_{i}"] = grid
     paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
-    out["text"] = [["line", "text"]] + [[str(i), p] for i, p in enumerate(paras, 1) if p.strip()]
+    out["text"] = capped([["line", "text"]] + [[str(i), p[:5000]] for i, p in enumerate(paras, 1) if p.strip()])
     return out
 
 def tables_from_pdf(data):
     try: txt = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed, or the file is not a readable PDF")
-    out = {"text": [["page", "line", "text"]]}
+    rows = [["page", "line", "text"]]
     for p, page in enumerate(txt.split("\f"), 1):
-        for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1): out["text"].append([str(p), str(n), line.strip()])
-    return out
+        for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1):
+            rows.append([str(p), str(n), line.strip()[:5000]])
+            if len(rows) > MAX_ROW_LOAD: break
+    return {"text": capped(rows)}
 
 def tables_from_json(data):
     try: obj = json.loads(data.decode("utf-8-sig"))
@@ -107,11 +199,17 @@ def tables_from_json(data):
         lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
         obj = lists[0] if lists else [obj]
     if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)): raise ValueError("JSON must be a list of objects")
-    keys = []
-    for r in obj:
+    keys = {}                                  # dict keeps order, O(1) membership
+    for r in obj[:MAX_ROW_LOAD + 1]:
+        if not isinstance(r, dict): continue
         for k in r:
-            if k not in keys: keys.append(k)
-    return {"data": [keys] + [[json.dumps(r.get(k)) if isinstance(r.get(k), (dict, list)) else r.get(k, "") for k in keys] for r in obj]}
+            if len(keys) >= MAX_COLS: break
+            keys.setdefault(k, None)
+    keys = list(keys)
+    cell = lambda v: json.dumps(v)[:5000] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1)
+    return {"data": g}
 
 def convert(filename, data):
     ext = os.path.splitext(filename.lower())[1]
@@ -123,14 +221,18 @@ def convert(filename, data):
     raise ValueError("Unsupported file type: " + (ext or "none"))
 
 def num(v):
-    try: return float(str(v).replace(",", "").replace("$", "").strip())
+    s = str(v).replace(",", "").replace("$", "").strip()
+    if not s or "_" in s or len(s) > 40: return None
+    try: x = float(s)
     except ValueError: return None
+    return x if math.isfinite(x) else None
 
 def load_table(base, grid):
     if len(grid) < 1: raise ValueError("empty table")
     if len(META) >= MAX_TABLES: raise ValueError("too many tables loaded")
     wide = len(grid[0]) > MAX_COLS
-    grid = [r[:MAX_COLS] for r in grid]
+    note0 = getattr(grid, 'note', '')
+    grid = Grid(r[:MAX_COLS] for r in grid); grid.note = note0
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
     body = [r + [""] * (len(cols) - len(r)) for r in grid[1:]]
@@ -139,14 +241,13 @@ def load_table(base, grid):
         vals = [r[i] for r in body if str(r[i]).strip() != ""]
         if vals and all(num(v) is not None for v in vals): types.append("REAL")
         else: types.append("TEXT")
-    notes = []
-    if len(body) > 200000: notes.append(f"Only the first 200,000 of {len(body):,} rows were loaded.")
+    notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
     name = clean_name(base, META.keys())
     with LOCK:
         DB.execute(f'CREATE TABLE "{name}" (' + ",".join(f'"{c}" {t}' for c, t in zip(cols, types)) + ")")
         DB.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})',
-            [[(num(r[i]) if types[i] == "REAL" and str(r[i]).strip() != "" else (r[i] if str(r[i]).strip() != "" else None)) for i in range(len(cols))] for r in body[:200000]])
+            [[(num(r[i]) if types[i] == "REAL" and str(r[i]).strip() != "" else (r[i] if str(r[i]).strip() != "" else None)) for i in range(len(cols))] for r in body])
         DB.commit()
     META[name] = {"source": base, "cols": [{"name": c, "type": t} for c, t in zip(cols, types)], "notes": notes}
     return name
@@ -164,7 +265,7 @@ def _auth(action, a, b, db, src):
     if action == sqlite3.SQLITE_FUNCTION: return sqlite3.SQLITE_DENY if (b or "").lower() in BAD_FUNCS else sqlite3.SQLITE_OK
     return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, 33) else sqlite3.SQLITE_DENY  # 33 = SQLITE_RECURSIVE
 
-def run_sql(sql, params=()):
+def run_sql(sql, params=(), limit=None):
     """Each query gets its own read-only connection with a time limit, so one slow query never blocks others."""
     sql = sql.strip().rstrip(";")
     if len(sql) > 20000: raise ValueError("query too long")
@@ -176,13 +277,14 @@ def run_sql(sql, params=()):
         con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         try:
             cur = con.execute(sql, params); cols = [d[0] for d in cur.description]
-            rows = cur.fetchmany(MAX_ROWS + 1)
+            cap = limit or MAX_ROWS; rows = cur.fetchmany(cap + 1)
         except sqlite3.OperationalError as e:
             if "interrupted" in str(e): raise ValueError(f"query stopped after {QUERY_SECONDS:g}s limit")
             raise
     finally: con.close()
-    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else v) for v in r) for r in rows[:MAX_ROWS]]
-    return {"columns": cols, "rows": rows, "truncated": len(rows) > MAX_ROWS}
+    truncated = len(rows) > cap
+    rows = [tuple(("<blob %d bytes>" % len(v)) if isinstance(v, bytes) else (v[:5000] if isinstance(v, str) else v) for v in r) for r in rows[:cap]]
+    return {"columns": cols, "rows": rows, "truncated": truncated}
 
 # ---------- plain-English questions (idea: Vanna's text-to-SQL, rule-based, no paid LLM) ----------
 def _find(words, cols):
@@ -206,8 +308,14 @@ def _ask(question, table):
         if re.search(rf"\b{w}\b", q): agg = f; break
     by = re.split(r"\b(?:by|per|for each|each|across)\b", q, maxsplit=1)
     left, right = by[0].split(), (by[1].split() if len(by) > 1 else [])
-    if re.search(r"\b(how many|count|number of)\b", q) and not right:
+    wants_count = re.search(r"\b(how many|count|number of)\b", q)
+    if wants_count and not right:
         return f"SELECT COUNT(*) AS rows FROM {t}", "Counting all rows.", []
+    if wants_count and right:
+        gd = _find(right, cols)
+        if gd:
+            lim = f" LIMIT {limit}" if m_n else ""
+            return (f'SELECT "{gd["name"]}", COUNT(*) AS row_count FROM {t} GROUP BY "{gd["name"]}" ORDER BY 2 {order}{lim}', f"Number of rows for each {gd['name']}.", [])
     measure = _find(left, nums) or _find(words, nums) or (nums[0] if nums else None)
     dim = _find(right, cols) if right else None
     a, b = _find(left, txts), (_find(right, nums) if right else None)
@@ -262,12 +370,15 @@ def to_markdown(table, limit=200):
     return "\n".join(["| " + " | ".join(r["columns"]) + " |", "|" + "---|" * len(r["columns"])] + ["| " + " | ".join(esc(v) for v in row) + " |" for row in r["rows"]])
 
 def to_csv(table):
-    r = run_sql(f'SELECT * FROM "{table}"'); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])
+    r = run_sql(f'SELECT * FROM "{table}"', limit=1_000_000); buf = io.StringIO(); w = csv.writer(buf); w.writerow(r["columns"])
     for row in r["rows"]: w.writerow(["'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v for v in row])  # block CSV formula injection
     return buf.getvalue()
 
 # ---------- HTTP ----------
-CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+def _read(name):
+    with open(os.path.join(HERE, name), "rb") as f: return f.read()
+
 class H(BaseHTTPRequestHandler):
     server_version = "DataLens"
     timeout = 15   # drop slow/stalled clients
@@ -298,7 +409,8 @@ class H(BaseHTTPRequestHandler):
         if not u: return
         p = u.path; qs = parse_qs(u.query)
         try:
-            if p == "/": return self._send(200, open(os.path.join(HERE, "index.html"), "rb").read(), "text/html")
+            if p == "/": return self._send(200, _read("index.html"), "text/html")
+            if p in ("/app.js", "/app.css"): return self._send(200, _read(p[1:]), "text/javascript" if p.endswith("js") else "text/css")
             if p == "/api/joins": return self._send(200, join_hints())
             if p == "/api/tables": return self._send(200, [{"name": k, **v} for k, v in META.items()])
             m = re.match(r"/api/(profile|md)/([\w]+)$", p)
