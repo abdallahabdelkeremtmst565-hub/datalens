@@ -2,13 +2,13 @@
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.9+). See README for upstream credits."""
-import csv, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
+import csv, datetime, decimal, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.14.0"
+__version__ = "0.18.0"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -130,28 +130,75 @@ def _col_index(ref):
     return idx - 1
 
 def _shared_strings(z):
-    out = []; st = {"in_t": False, "cur": []}
+    out = []; st = {"in_t": False, "cur": [], "clen": 0}
     def start(n, a):
         if n == "t": st["in_t"] = True
-        elif n == "si": st["cur"] = []
+        elif n == "si": st["cur"], st["clen"] = [], 0
     def end(n):
         if n == "t": st["in_t"] = False
         elif n == "si":
             out.append("".join(st["cur"])[:5000])
             if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
     def chars(d):
-        if st["in_t"] and sum(map(len, st["cur"])) < 5000: st["cur"].append(d)
+        if st["in_t"] and st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
     stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
     return out
 
-def _sheet_grid(z, path, ss):
-    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "buf": None, "tag": None, "seen": 0, "width": 0}
+XL_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))   # built-in date/time number formats
+def _date_style_ids(z):
+    """Style indexes whose number format is a date or time, so serial numbers can become ISO dates."""
+    if "xl/styles.xml" not in z.namelist(): return set()
+    M = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    root = safe_xml(_read_part(z, "xl/styles.xml", 5_000_000))
+    custom = {}
+    nf = root.find(M + "numFmts")
+    if nf is not None:
+        for x in nf.iter(M + "numFmt"):
+            try: custom[int(x.get("numFmtId"))] = x.get("formatCode", "")
+            except (TypeError, ValueError): pass
+    cache = {}
+    def is_date(i):
+        if i in cache: return cache[i]
+        r = False
+        if i in XL_DATE_FMTS: r = True
+        else:
+            code = (custom.get(i) or "")[:255].lower()   # Excel caps format codes at 255 chars: regexes below stay trivial
+            if code:
+                code = re.sub(r'"[^"]*"|\\.', "", code)         # quoted literals and escaped chars
+                code = re.sub(r"\[[^\[\]]*\]", "", code)      # [Red], [$-409], [h] sections (linear: stops at the next "[")
+                r = bool(re.search(r"[yd]", code) or re.search(r"(^|[^a-z])m{1,5}([^a-z]|$)", code))
+        cache[i] = r
+        return r
+    out = set(); cx = root.find(M + "cellXfs")
+    if cx is not None:
+        xfs = list(cx.iter(M + "xf"))
+        used = set()   # only formats an xf actually references are ever evaluated
+        for xf in xfs:
+            try: used.add(int(xf.get("numFmtId", "0")))
+            except (TypeError, ValueError): pass
+        for idx, xf in enumerate(xfs):
+            try:
+                n = int(xf.get("numFmtId", "0"))
+                if n in used and is_date(n): out.add(idx)
+            except (TypeError, ValueError): pass
+    return out
+
+def _xl_serial(v):
+    """An Excel day serial becomes an ISO date (with time when it has a fraction); anything else is unchanged."""
+    try: x = float(v)
+    except ValueError: return v
+    if not (0 < x < 2958466): return v   # 2958465 = 9999-12-31
+    d = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=x)
+    return d.date().isoformat() if x == int(x) else d.strftime("%Y-%m-%d %H:%M")
+
+def _sheet_grid(z, path, ss, date_styles=frozenset()):
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0}
     def start(n, a):
         if n == "row": st["cells"] = {}
-        elif n == "c": st["ref"], st["t"], st["buf"] = a.get("r"), a.get("t"), None
-        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []
+        elif n == "c": st["ref"], st["t"], st["s"], st["buf"], st["blen"] = a.get("r"), a.get("t"), a.get("s"), None, 0
+        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []; st["blen"] = st["blen"] if n == "t" else 0
     def chars(d):
-        if st["tag"] and st["buf"] is not None and sum(map(len, st["buf"])) < 5000: st["buf"].append(d)
+        if st["tag"] and st["buf"] is not None and st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
     def end(n):
         if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
         if n == "c" and st["cells"] is not None and st["buf"] is not None:
@@ -161,6 +208,10 @@ def _sheet_grid(z, path, ss):
                 if st["t"] == "s":
                     try: val = ss[int(val)]
                     except (ValueError, IndexError): val = ""
+                elif st["t"] in (None, "n") and val and st["s"] is not None:
+                    try:
+                        if int(st["s"]) in date_styles: val = _xl_serial(val)
+                    except ValueError: pass
                 if val != "": st["cells"][i] = val
         elif n == "row" and st["cells"]:
             st["seen"] += 1; width = max(st["cells"]) + 1; st["width"] = max(st["width"], width)
@@ -174,6 +225,7 @@ def _sheet_grid(z, path, ss):
 def tables_from_xlsx(data):
     z = safe_zip(data); out = {}
     ss = _shared_strings(z) if "xl/sharedStrings.xml" in z.namelist() else []
+    ds = _date_style_ids(z)
     wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
     rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -182,28 +234,62 @@ def tables_from_xlsx(data):
         if n_sheet >= MAX_SHEETS: skipped += 1; continue
         target = (rel.get(sh.get(rid)) or "").lstrip("/")
         if not target: continue
-        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
+        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss, ds)
     if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
     return out
 
 def tables_from_docx(data):
-    z = safe_zip(data)
-    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    root = safe_xml(_read_part(z, "word/document.xml")); out = {}
-    skipped = 0
-    for i, tbl in enumerate(root.iter(W + "tbl"), 1):
-        if i > MAX_SHEETS: skipped += 1; continue
-        grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
-        if grid: out[f"table_{i}"] = grid
-    paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
-    out["text"] = capped([["line", "text"]] + [[str(i), p[:MAX_CELL_CHARS]] for i, p in enumerate(paras, 1) if p.strip()], extra=(f"{skipped} more table(s) were not read (limit {MAX_SHEETS})." if skipped else ""))
+    """Streamed (no document tree in memory), with the same row/cell caps as the other loaders."""
+    z = safe_zip(data); out = {}
+    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None}
+    def start(n, a):
+        if n == "tbl":
+            st["depth"] += 1
+            if st["depth"] == 1:
+                st["ntbl"] += 1
+                if st["ntbl"] <= MAX_SHEETS: st["tbl"], st["width"], st["seen"] = Grid(), 0, 0
+        elif st["depth"] == 1 and st["tbl"] is not None:
+            if n == "tr": st["row"] = []
+            elif n == "tc": st["cell"], st["clen"] = [], 0
+        elif not st["depth"] and n == "p": st["pbuf"], st["plen"] = [], 0
+    def chars(d):
+        if st["cell"] is not None:
+            if st["clen"] < MAX_CELL_CHARS: st["cell"].append(d); st["clen"] += len(d)
+        elif st["pbuf"] is not None:
+            if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
+    def end(n):
+        if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
+            st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS]); st["cell"] = None
+        elif n == "tr" and st["depth"] == 1 and st["row"] is not None:
+            if st["row"]:
+                st["seen"] += 1; st["width"] = max(st["width"], len(st["row"]))
+                if len(st["tbl"]) <= MAX_ROW_LOAD and (len(st["tbl"]) + 1) * max(st["width"], 1) <= MAX_CELLS: st["tbl"].append(st["row"])
+            st["row"] = None
+        elif n == "tbl":
+            if st["depth"] == 1 and st["tbl"] is not None:
+                g = st["tbl"]
+                if st["seen"] > len(g): g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+                if g: out[f"table_{st['ntbl']}"] = g
+                st["tbl"] = None
+            st["depth"] -= 1
+        elif n == "p" and st["pbuf"] is not None:
+            txt = "".join(st["pbuf"]).strip()
+            if txt:
+                st["pseen"] += 1
+                if len(st["paras"]) <= MAX_ROW_LOAD: st["paras"].append(txt[:MAX_CELL_CHARS])
+            st["pbuf"] = None
+    stream_xml(z, "word/document.xml", start, end, chars)
+    skipped = max(0, st["ntbl"] - MAX_SHEETS); extra = []
+    if skipped: extra.append(f"{skipped} more table(s) were not read (limit {MAX_SHEETS}).")
+    if st["pseen"] > len(st["paras"]): extra.append(f"Only the first {len(st['paras']):,} text lines were loaded (row limit {MAX_ROW_LOAD:,}).")
+    out["text"] = capped([["line", "text"]] + [[str(i), p] for i, p in enumerate(st["paras"], 1)], extra=" ".join(extra))
     return out
 
 def tables_from_pdf(data):
     """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
-    try: p = subprocess.Popen(["pdftotext", "-layout", "-", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     timer = threading.Timer(30, p.kill); timer.start()
     def feed():
@@ -216,6 +302,7 @@ def tables_from_pdf(data):
     raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
     if cut: p.kill()
     p.wait(); timer.cancel()
+    if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     if p.returncode not in (0, None) and not cut and not raw: raise ValueError("could not read this PDF (is it encrypted or damaged?)")
     txt = raw[:MAX_PDF_BYTES].decode("utf-8", "replace")
     rows = [["page", "line", "text"]]; clipped = False; stop = False
@@ -263,8 +350,15 @@ def convert(filename, data):
     raise ValueError("Unsupported file type: " + (ext or "none"))
 
 def num(v):
-    s = str(v).replace(",", "").replace("$", "").strip()
+    """Parse a typed number. Handles both locales explicitly: 1,234.56 and 1.234,56 both work;
+    a lone comma is a thousands separator only in a full thousands pattern (1,234), else a decimal mark (1,56)."""
+    s = str(v).replace("$", "").strip()
     if not s or "_" in s or len(s) > 40: return None
+    if "," in s:
+        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
+        elif re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")        # 1,234 or 1,234.5
+        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
+        else: s = s.replace(",", "")
     try: x = float(s)
     except ValueError: return None
     return x if math.isfinite(x) else None
@@ -302,6 +396,7 @@ def infer_type(vals):
         return "TEXT", "numbers larger than 64 bits"
     if all(num(v) is not None for v in vals):
         if any(len(re.sub(r"\D", "", x.lower().split("e")[0]).lstrip("0")) > 15 for x in c): return "TEXT", "more digits than a decimal number can hold exactly"
+        if any("," in str(v) and "." in str(v) and str(v).rindex(",") > str(v).rindex(".") for v in vals): return "REAL", "decimal comma"
         return "REAL", ""
     return "TEXT", ""
 
@@ -320,7 +415,9 @@ def load_table(base, grid):
         t, why = infer_type([r[i] for r in body if str(r[i]).strip() != ""]); types.append(t)
         if why: kept.append((cols[i], why))
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
-    for cname, why in kept[:10]: notes.append(f'Column {cname} is kept as text to preserve its exact digits ({why}). Sums and averages need a number column.')
+    for cname, why in kept[:10]:
+        if why == "decimal comma": notes.append(f"Column {cname} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right.")
+        else: notes.append(f'Column {cname} is kept as text to preserve its exact digits ({why}). Sums and averages need a number column.')
     if wide: notes.append(f"Only the first {MAX_COLS} columns were loaded.")
     name = clean_name(base, META.keys())
     with LOCK:
@@ -344,6 +441,18 @@ def _auth(action, a, b, db, src):
     if action == sqlite3.SQLITE_FUNCTION: return sqlite3.SQLITE_DENY if (b or "").lower() in BAD_FUNCS else sqlite3.SQLITE_OK
     return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, 33) else sqlite3.SQLITE_DENY  # 33 = SQLITE_RECURSIVE
 
+class _DSum:
+    """Exact decimal SUM: values add up from their shortest-round-trip text, so 0.1 + 0.2 = 0.3 (money-safe)."""
+    def __init__(self): self.t, self.n = decimal.Decimal(0), 0
+    def step(self, v):
+        if v is not None:
+            try: self.t += decimal.Decimal(str(v)); self.n += 1
+            except decimal.InvalidOperation: pass
+    def finalize(self):
+        if not self.n: return None
+        f = float(self.t)
+        return f if decimal.Decimal(str(f)) == self.t else str(self.t)   # text when a float would change the shown digits
+
 def run_sql(sql, params=(), limit=None):
     """Each query gets its own read-only connection with a time limit, so one slow query never blocks others."""
     sql = sql.strip().rstrip(";")
@@ -351,7 +460,7 @@ def run_sql(sql, params=(), limit=None):
     if ";" in sql or not re.match(r"(?is)^\s*(select|with)\b", sql): raise ValueError("Only a single SELECT query is allowed")
     con = sqlite3.connect(URI, uri=True, timeout=5)
     try:
-        con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth)
+        con.execute("PRAGMA query_only=1"); con.set_authorizer(_auth); con.create_aggregate("DSUM", 1, _DSum)
         deadline = time.monotonic() + QUERY_SECONDS
         con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         try:
@@ -413,23 +522,24 @@ def _ask(question, table, agg_override=None):
     if dim and len([c for c in txts if _find(right or left, [c])]) > 1: notes.append(f'More than one category column matched, I picked "{dim["name"]}".')
     if measure and not explicit and agg_override is None: raise NeedAgg(measure["name"])   # never assume SUM: ask first
     if agg_override: agg = agg_override
+    wants_time = re.search(r"\b(over time|trend|monthly|per month|by month)\b", q)
+    date_col = next((c for c in cols if "date" in c["name"]), None)
+    if wants_time and not date_col: notes.append("No date column to group by month, so this is the overall figure.")
+    afn = "DSUM" if agg == "SUM" and measure and measure["type"] == "REAL" else agg   # exact decimal sums for money
     if agg == "COUNT":
-        if re.search(r"\b(over time|trend|monthly|per month|by month)\b", q):
-            d = next((c for c in cols if "date" in c["name"]), None)
-            if d: return f'SELECT substr("{d["name"]}",1,7) AS month, COUNT(*) AS row_count FROM {t} GROUP BY month ORDER BY month', "Number of rows per month.", notes
+        if wants_time and date_col:
+            return f'SELECT substr("{date_col["name"]}",1,7) AS month, COUNT(*) AS row_count FROM {t} GROUP BY month ORDER BY month', "Number of rows per month.", notes
         if dim: return f'SELECT "{dim["name"]}", COUNT(*) AS row_count FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}' + (f" LIMIT {limit}" if m_n else ""), f"Number of rows for each {dim['name']}.", notes
         return f"SELECT COUNT(*) AS row_count FROM {t}", "Counting all rows.", notes
-    if re.search(r"\b(over time|trend|monthly|per month|by month)\b", q):
-        d = next((c for c in cols if "date" in c["name"]), None)
-        if d and measure:
-            return (f'SELECT substr("{d["name"]}",1,7) AS month, {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY month ORDER BY month',
-                    f"{agg} of {measure['name']} per month.", notes)
+    if wants_time and date_col and measure:
+        return (f'SELECT substr("{date_col["name"]}",1,7) AS month, {afn}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY month ORDER BY month',
+                f"{agg} of {measure['name']} per month.", notes)
     if measure and dim:
         lim = f" LIMIT {limit}" if m_n else ""   # no silent cut: a plain "by region" returns every group (run_sql caps with a stated truncation)
-        return (f'SELECT "{dim["name"]}", {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}{lim}',
+        return (f'SELECT "{dim["name"]}", {afn}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}{lim}',
                 f"{agg} of {measure['name']} grouped by {dim['name']}.", notes)
     if measure:
-        return f'SELECT {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows.", notes
+        return f'SELECT {afn}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows.", notes
     return f"SELECT * FROM {t} LIMIT 20", "I could not match your words to columns, so here are the first rows. Try: top 5 <category> by <number column>.", ["No columns matched your question."]
 
 GENERATED_RE = re.compile(r"^col(_\d+)?$")   # placeholder names from missing headers: never a real join key
