@@ -1,4 +1,5 @@
-import io, json, sys, zipfile, unittest, importlib
+import os, subprocess
+import io, json, os, subprocess, sys, zipfile, unittest, importlib
 import datalens as d
 
 def make_docx():
@@ -135,6 +136,45 @@ class T(unittest.TestCase):
     def test_zip_bomb_guard(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); z.writestr("xl/workbook.xml", "0" * (101 * 1024 * 1024)); z.close()
         with self.assertRaises(Exception): d.ingest("x.xlsx", b.getvalue())
+def make_pdf(lines):
+    """Smallest valid PDF with the given text lines (no libraries needed)."""
+    text = "BT /F1 12 Tf 72 720 Td 14 TL " + " ".join(f"({l}) Tj T*" for l in lines) + " ET"
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            f"<< /Length {len(text)} >>\nstream\n{text}\nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out = b"%PDF-1.4\n"; offs = []
+    for i, o in enumerate(objs, 1): offs.append(len(out)); out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    x = len(out); out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
+
+HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
+class Release(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    @unittest.skipUnless(HAVE_PDFTOTEXT, "pdftotext (poppler) not installed")
+    def test_pdf_text_loaded(self):
+        t = d.ingest("a.pdf", make_pdf(["Hello", "World"]))[0]
+        self.assertEqual([r[0] for r in d.run_sql(f"select text from {t}")["rows"]], ["Hello", "World"])
+    def test_pdf_without_poppler_clear_error(self):
+        old = os.environ["PATH"]; os.environ["PATH"] = "/nonexistent"
+        try:
+            with self.assertRaises(ValueError) as cm: d.ingest("a.pdf", make_pdf(["x"]))
+        finally: os.environ["PATH"] = old
+        self.assertIn("poppler", str(cm.exception))
+    def test_every_truncation_warns(self):
+        wide = (",".join(f"c{i}" for i in range(1001)) + "\n" + ",".join("1" for _ in range(1001))).encode()
+        self.assertIn("1000 columns", " ".join(d.META[d.ingest("w.csv", wide)[0]]["notes"]))
+        self.assertIn("shortened", " ".join(d.META[d.ingest("l.csv", b"a\n" + b"x" * 6000 + b"\n")[0]]["notes"]))
+        self.assertIn("distinct keys", " ".join(d.META[d.ingest("k.json", json.dumps([{f"k{i}": 1 for i in range(1100)}]).encode())[0]]["notes"]))
+        self.assertIn("data rows were loaded", " ".join(d.META[d.ingest("r.csv", b"a\n" + b"1\n" * 200005)[0]]["notes"]))
+    def test_input_byte_cap(self):
+        old = d.MAX_INPUT; d.MAX_INPUT = 100
+        try:
+            for n in ("a.csv", "a.json", "a.pdf"):
+                with self.assertRaises(ValueError): d.ingest(n, b"x" * 500)
+        finally: d.MAX_INPUT = old
+
 class HTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
