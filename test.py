@@ -739,19 +739,35 @@ class SafeSumTests(unittest.TestCase):
                 self.assertEqual(d.run_sql(f"SELECT SUM(a) FROM {t}")["rows"][0][0], 15, flag)
         finally: d._SUM_OVERFLOW_NULL = old
     def test_overflow_is_inf_on_every_sqlite_build(self):
-        # The CI py3.13 runner's SQLite returns NULL for SUM(1e308 + 1e308) where local 3.37/3.50 return
-        # Inf (that was the red run 46763997593). _SUM_OVERFLOW_NULL swaps in _SafeSum, so both build
-        # families produce the same JSON-safe "inf" text plus the overflow warning.
+        # Native behavior differs by SQLite build (the 3.45-3.49 family on the CI runners returns NULL
+        # for SUM(1e308 + 1e308); 3.37/3.50 return Inf). DataLens must give the same JSON-safe "inf"
+        # text plus warning either way. Part 1 runs the REAL build exactly as the probe configured it
+        # (never force the flag off: on a NULL build that contradicts reality - the v0.19.11 CI red).
+        # Part 2 forces the _SafeSum swap, which must behave identically on any build.
+        t = d.ingest("x.csv", b"a\n1e308\n1e308\n")[0]
+        r = d.run_sql(f"SELECT SUM(a) FROM {t}")
+        self.assertEqual(r["rows"][0][0], "inf")
+        self.assertTrue(any("overflowed" in w for w in r["warnings"]))
+        json.dumps(r)
         old = d._SUM_OVERFLOW_NULL
         try:
-            for flag in (False, True):
-                d._SUM_OVERFLOW_NULL = flag
-                t = d.ingest("x.csv", b"a\n1e308\n1e308\n")[0]
-                r = d.run_sql(f"SELECT SUM(a) FROM {t}")
-                self.assertEqual(r["rows"][0][0], "inf", flag)
-                self.assertTrue(any("overflowed" in w for w in r["warnings"]), flag)
-                json.dumps(r)
+            d._SUM_OVERFLOW_NULL = True
+            r = d.run_sql(f"SELECT SUM(a) FROM {t}")
+            self.assertEqual(r["rows"][0][0], "inf")
+            self.assertTrue(any("overflowed" in w for w in r["warnings"]))
         finally: d._SUM_OVERFLOW_NULL = old
+    def test_probe_agrees_with_the_real_build(self):
+        # The probe must reflect what THIS SQLite actually does with a SUM float overflow, across
+        # every probed shape. Re-run the probe itself: the module global can legitimately differ
+        # mid-suite because other tests force and restore it.
+        con = sqlite3.connect(":memory:")
+        try:
+            natives = [con.execute(q).fetchone()[0] for q in (
+                "select sum(x) from (select 1e308 x union all select 1e308)",
+                "select sum(x) from (select -1e308 x union all select -1e308)",
+                "select sum(x) from (select 1.7976931348623157e308 x union all select 1.7976931348623157e308)")]
+        finally: con.close()
+        self.assertEqual(d._sum_overflow_returns_null(), any(v is None for v in natives))
     def test_safesum_keeps_integer_overflow_guidance(self):
         old = d._SUM_OVERFLOW_NULL
         try:
