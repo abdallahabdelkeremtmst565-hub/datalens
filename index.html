@@ -1,0 +1,64 @@
+<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DataLens</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--ink:#1b2033;--mut:#6b7390;--line:#e3e6f0;--acc:#4f46e5;--acc2:#e0e7ff;--ok:#059669}
+[data-theme=dark]{--bg:#0f1220;--card:#181c30;--ink:#e8ebf7;--mut:#98a0c0;--line:#2a3050;--acc:#8b87ff;--acc2:#262b52;--ok:#34d399}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,Segoe UI,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap}
+h1{font-size:19px;margin:0;letter-spacing:-.3px}h1 b{color:var(--acc)}.sp{flex:1}
+button,select,input,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 11px}
+button{cursor:pointer}button.p{background:var(--acc);color:#fff;border-color:var(--acc)}button:hover{filter:brightness(.96)}
+main{max-width:1100px;margin:0 auto;padding:18px}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:22px;text-align:center;color:var(--mut);background:var(--card)}.drop.on{border-color:var(--acc);background:var(--acc2)}
+.tabs{display:flex;gap:6px;margin:16px 0 10px;flex-wrap:wrap}.tabs button.on{background:var(--acc2);border-color:var(--acc);color:var(--acc);font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.bar{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center}
+.scroll{overflow:auto;max-height:420px;border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:13.5px}th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}th{position:sticky;top:0;background:var(--card);cursor:pointer}td.n{text-align:right;font-variant-numeric:tabular-nums}
+textarea{width:100%;min-height:90px;font-family:ui-monospace,Menlo,monospace}.mut{color:var(--mut);font-size:13px}.err{color:#dc2626}code{background:var(--acc2);padding:1px 6px;border-radius:5px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.chip{font-size:12.5px;padding:3px 10px;border-radius:99px;background:var(--acc2);color:var(--acc);cursor:pointer;border:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}.pc{border:1px solid var(--line);border-radius:10px;padding:10px}
+svg text{fill:var(--mut);font-size:11px}
+@media(max-width:600px){main{padding:10px}header{padding:10px 12px}.scroll{max-height:340px}}
+</style></head><body>
+<header><h1>Data<b>Lens</b></h1><span class="mut">files in, answers out</span><span class="sp"></span>
+<select id="tsel" aria-label="table"></select><button id="theme" title="Toggle light/dark">Theme</button></header>
+<main>
+<div class="drop" id="drop">Drop CSV, Excel (.xlsx), Word (.docx), PDF or JSON files here, or <label style="color:var(--acc);cursor:pointer;text-decoration:underline"><input id="file" type="file" multiple hidden>browse</label><div class="mut" id="msg">Files stay in memory on this machine only.</div></div>
+<div class="tabs" id="tabs"></div>
+<div class="card" id="view"></div>
+</main>
+<script>
+const $=s=>document.querySelector(s),E=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);k.flat().forEach(x=>e.append(x));return e};
+const api=(u,o)=>fetch(u,o).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
+let tables=[],cur='',tab='data',st={off:0,q:'',sort:'',dir:'asc'},last=null;
+const TABS={data:'Data',ask:'Ask',sql:'SQL',profile:'Profile',md:'Markdown'};
+function theme(t){document.documentElement.dataset.theme=t;localStorage.dl=t}theme(localStorage.dl||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'));
+$('#theme').onclick=()=>theme(document.documentElement.dataset.theme=='dark'?'light':'dark');
+async function load(){tables=await api('/api/tables');const s=$('#tsel');s.replaceChildren(...tables.map(t=>E('option',{value:t.name,textContent:t.name})));if(!cur||!tables.find(t=>t.name==cur))cur=tables[0]?.name||'';s.value=cur;render()}
+$('#tsel').onchange=e=>{cur=e.target.value;st={off:0,q:'',sort:'',dir:'asc'};render()};
+async function up(files){for(const f of files){try{$('#msg').textContent='Reading '+f.name+'...';const r=await api('/api/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f});cur=r.tables[0];$('#msg').textContent='Loaded: '+r.tables.join(', ')}catch(e){$('#msg').textContent=f.name+': '+e.message}}await load()}
+$('#file').onchange=e=>up(e.target.files);const d=$('#drop');
+d.ondragover=e=>{e.preventDefault();d.classList.add('on')};d.ondragleave=()=>d.classList.remove('on');d.ondrop=e=>{e.preventDefault();d.classList.remove('on');up(e.dataTransfer.files)};
+function tbl(r){const c=r.columns;return E('div',{className:'scroll'},E('table',{},E('thead',{},E('tr',{},c.map(x=>E('th',{textContent:x,onclick:()=>{if(tab!='data')return;st.dir=st.sort==x&&st.dir=='asc'?'desc':'asc';st.sort=x;st.off=0;render()}})))),E('tbody',{},r.rows.map(row=>E('tr',{},row.map(v=>E('td',{className:typeof v=='number'?'n':'',textContent:v==null?'':typeof v=='number'?+v.toFixed(2):v})))))))}
+function chart(r){if(r.columns.length!=2||r.rows.length<2||r.rows.length>40||typeof r.rows[0][1]!='number')return '';const rows=r.rows,mx=Math.max(...rows.map(x=>x[1]),1),W=innerWidth<600?380:640,rh=innerWidth<600?30:26,H=rows.length*rh+8;
+const ns='http://www.w3.org/2000/svg',s=document.createElementNS(ns,'svg');s.setAttribute('viewBox',`0 0 ${W} ${H}`);s.setAttribute('width','100%');s.setAttribute('role','img');s.setAttribute('aria-label','bar chart');
+rows.forEach((x,i)=>{const w=Math.max(2,(x[1]/mx)*(W-(innerWidth<600?190:230))),y=i*rh+4;const b=document.createElementNS(ns,'rect');b.setAttribute('x',110);b.setAttribute('y',y);b.setAttribute('width',w);b.setAttribute('height',rh-8);b.setAttribute('rx',4);b.setAttribute('fill','var(--acc)');s.append(b);
+const l=document.createElementNS(ns,'text');l.setAttribute('x',104);l.setAttribute('y',y+13);l.setAttribute('text-anchor','end');l.textContent=String(x[0]).slice(0,22);s.append(l);
+const v=document.createElementNS(ns,'text');v.setAttribute('x',116+w);v.setAttribute('y',y+13);v.textContent=(+x[1].toFixed(2)).toLocaleString();s.append(v)});return E('div',{style:'margin-top:12px'},s)}
+function show(box,r){box.replaceChildren(E('div',{className:'mut',textContent:r.rows.length+' rows'+(r.truncated?' (truncated)':'')}),tbl(r),chart(r))}
+async function render(){const tb=$('#tabs');tb.replaceChildren(...Object.entries(TABS).map(([k,v])=>E('button',{className:tab==k?'on':'',textContent:v,onclick:()=>{tab=k;render()}})));const v=$('#view');
+if(!cur){v.replaceChildren(E('p',{className:'mut',textContent:'No tables yet. Drop a file above, or start the server with a file path.'}));return}
+try{
+if(tab=='data'){const r=await api(`/api/table/${cur}?limit=50&offset=${st.off}&q=${encodeURIComponent(st.q)}&sort=${st.sort}&dir=${st.dir}`);
+const q=E('input',{placeholder:'Search all columns',value:st.q,onkeydown:e=>{if(e.key=='Enter'){st.q=e.target.value;st.off=0;render()}}});
+v.replaceChildren(E('div',{className:'bar'},q,E('span',{className:'mut',textContent:`${st.off+1}-${Math.min(st.off+50,r.total)} of ${r.total}`}),E('span',{className:'sp'}),E('button',{textContent:'Prev',disabled:!st.off,onclick:()=>{st.off-=50;render()}}),E('button',{textContent:'Next',disabled:st.off+50>=r.total,onclick:()=>{st.off+=50;render()}}),E('a',{href:`/export/${cur}.csv`,textContent:'Export CSV',style:'color:var(--acc)'})),tbl(r))}
+if(tab=='ask'){const cols=tables.find(t=>t.name==cur).cols,nm=cols.find(c=>c.type=='REAL'),tx=cols.find(c=>c.type=='TEXT'&&!/date|time|id$/.test(c.name))||cols.find(c=>c.type=='TEXT');const ex=nm&&tx?[`top 5 ${tx.name} by ${nm.name}`,`average ${nm.name} by ${tx.name}`,`total ${nm.name} by ${tx.name}`,'how many rows']:['how many rows'];
+const inp=E('input',{placeholder:'e.g. top 5 product by revenue',style:'flex:1;min-width:200px'}),out=E('div'),go=async q=>{inp.value=q;try{const r=await api('/api/ask',{method:'POST',body:JSON.stringify({table:cur,question:q})});last=r.sql;const b=E('div');show(b,r);out.replaceChildren(E('p',{className:'mut'},r.explanation+' '),E('code',{textContent:r.sql}),E('div',{style:'margin-top:8px'}),b)}catch(e){out.replaceChildren(E('p',{className:'err',textContent:e.message}))}};
+inp.onkeydown=e=>{if(e.key=='Enter')go(inp.value)};v.replaceChildren(E('div',{className:'bar'},inp,E('button',{className:'p',textContent:'Ask',onclick:()=>go(inp.value)})),E('div',{className:'chips'},ex.map(x=>E('button',{className:'chip',textContent:x,onclick:()=>go(x)}))),E('p',{className:'mut',textContent:'Rule-based, no AI service, no data leaves your machine. It shows the SQL so you can check it.'}),out)}
+if(tab=='sql'){const ta=E('textarea',{value:last||`SELECT * FROM "${cur}" LIMIT 20`,spellcheck:false}),out=E('div');const run=async()=>{try{show(out,await api('/api/sql',{method:'POST',body:JSON.stringify({sql:ta.value})}))}catch(e){out.replaceChildren(E('p',{className:'err',textContent:e.message}))}};v.replaceChildren(ta,E('div',{className:'bar',style:'margin-top:8px'},E('button',{className:'p',textContent:'Run (read-only)',onclick:run}),E('span',{className:'mut',textContent:'One SELECT at a time. Writes are blocked by SQLite itself.'})),out);run()}
+if(tab=='profile'){const p=await api('/api/profile/'+cur);v.replaceChildren(E('div',{className:'grid'},p.map(c=>E('div',{className:'pc'},E('b',{textContent:c.name}),E('span',{className:'mut',textContent:' '+c.type}),E('div',{className:'mut',textContent:`${c.filled} filled, ${c.missing} missing, ${c.distinct} distinct`}),E('div',{textContent:c.type=='REAL'?`min ${c.min}, avg ${c.avg}, max ${c.max}`:'top: '+c.top.map(t=>t[0]+' ('+t[1]+')').join(', ')})))))}
+if(tab=='md'){const m=await api('/api/md/'+cur);v.replaceChildren(E('p',{className:'mut',textContent:'Document-to-Markdown view, ready to paste into notes or an LLM prompt.'}),E('textarea',{value:m.markdown,readOnly:true,style:'min-height:300px'}))}
+}catch(e){v.replaceChildren(E('p',{className:'err',textContent:e.message}))}}
+const H=new URLSearchParams(location.hash.slice(1));if(H.get('tab'))tab=H.get('tab');if(H.get('theme'))document.documentElement.dataset.theme=H.get('theme');
+load().then(()=>{if(H.get('q')&&tab=='ask'){const i=document.querySelector('#view input');i.value=H.get('q');i.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))}});
+</script></body></html>
