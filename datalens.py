@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-__version__ = "0.11.0"
+__version__ = "0.13.0"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -29,7 +29,8 @@ class Grid(list):
     note = ""
 
 def clean_name(s, used=()):
-    s = re.sub(r"[^0-9a-zA-Z_]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
+    # \w keeps non-ASCII letters (Arabic, accented Latin, CJK...) so original headers survive.
+    s = re.sub(r"[^\w]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
     if s[0].isdigit(): s = "c_" + s
     base, n = s, 2
     while s in used: s, n = f"{base}_{n}", n + 1
@@ -268,6 +269,19 @@ def num(v):
     except ValueError: return None
     return x if math.isfinite(x) else None
 
+def looks_like_header(row):
+    """A header row is all text. A first row holding numbers is data, even when it comes first
+    (summary tabs like a label/value sheet whose first row is Total, 5000)."""
+    filled = [str(c).strip() for c in row if str(c).strip() != ""]
+    return bool(filled) and all(num(c) is None for c in filled)
+
+def with_generated_header(grid, note=""):
+    """Prepend col_1..col_N as the header when the first row is data; keeps the row and says so."""
+    hdr = [f"col_{i + 1}" for i in range(len(grid[0]))]
+    g = Grid([hdr] + [list(r) for r in grid])
+    g.note = (note + " The first row looked like data, not column names, so the columns are named col_1, col_2, ... and that row was kept as data.").strip()
+    return g
+
 def _cell(v, t):
     if str(v).strip() == "": return None
     if t == "INTEGER": return int(_clean(v))
@@ -283,6 +297,7 @@ def infer_type(vals):
     c = [_clean(v) for v in vals]
     if all(INT_RE.match(x) for x in c):
         if any(LEAD0_RE.match(x) for x in c): return "TEXT", "leading zeros"
+        if any(len(x.lstrip("+-").lstrip("0")) > 19 for x in c): return "TEXT", "numbers larger than 64 bits"   # int() would overflow the digit cap
         if all(abs(int(x)) <= 9223372036854775807 for x in c): return "INTEGER", ""
         return "TEXT", "numbers larger than 64 bits"
     if all(num(v) is not None for v in vals):
@@ -296,6 +311,7 @@ def load_table(base, grid):
     wide = len(grid[0]) > MAX_COLS
     note0 = getattr(grid, 'note', '')
     grid = Grid(r[:MAX_COLS] for r in grid); grid.note = note0
+    if not looks_like_header(grid[0]): grid = with_generated_header(grid, note0)
     used = []; cols = []
     for h in grid[0]: cols.append(clean_name(h, cols))
     body = [r + [""] * (len(cols) - len(r)) for r in grid[1:]]
@@ -409,19 +425,21 @@ def _ask(question, table, agg_override=None):
             return (f'SELECT substr("{d["name"]}",1,7) AS month, {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY month ORDER BY month',
                     f"{agg} of {measure['name']} per month.", notes)
     if measure and dim:
-        lim = f" LIMIT {limit}" if m_n or len(cols) > 0 else ""
+        lim = f" LIMIT {limit}" if m_n else ""   # no silent cut: a plain "by region" returns every group (run_sql caps with a stated truncation)
         return (f'SELECT "{dim["name"]}", {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t} GROUP BY "{dim["name"]}" ORDER BY 2 {order}{lim}',
                 f"{agg} of {measure['name']} grouped by {dim['name']}.", notes)
     if measure:
         return f'SELECT {agg}("{measure["name"]}") AS {agg.lower()}_{measure["name"]} FROM {t}', f"{agg} of {measure['name']} over all rows.", notes
     return f"SELECT * FROM {t} LIMIT 20", "I could not match your words to columns, so here are the first rows. Try: top 5 <category> by <number column>.", ["No columns matched your question."]
 
+GENERATED_RE = re.compile(r"^col(_\d+)?$")   # placeholder names from missing headers: never a real join key
 def join_hints():
     """Suggest joins: columns with the same name and type in two different tables."""
     out = []; names = list(META)
     for i, a in enumerate(names):
         for b in names[i + 1:]:
             for ca in META[a]["cols"]:
+                if GENERATED_RE.match(ca["name"]): continue
                 for cb in META[b]["cols"]:
                     if ca["name"] == cb["name"] and ca["type"] == cb["type"]:
                         out.append({"a": a, "b": b, "column": ca["name"], "sql": f'SELECT * FROM "{a}" JOIN "{b}" ON "{a}"."{ca["name"]}" = "{b}"."{ca["name"]}" LIMIT 50'})
@@ -485,7 +503,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = self._guard()
         if not u: return
-        p = u.path; qs = parse_qs(u.query)
+        p = unquote(u.path); qs = parse_qs(u.query)   # browsers percent-encode non-ASCII table names
         try:
             if p == "/": return self._send(200, _read("index.html"), "text/html")
             if p == "/favicon.ico": return self._send(204, b"", "image/x-icon")
@@ -527,8 +545,9 @@ class H(BaseHTTPRequestHandler):
             req = json.loads(body or b"{}")
             if u.path == "/api/sql": return self._send(200, run_sql(req.get("sql", "")))
             if u.path == "/api/ask":
-                if req.get("table") not in META: raise ValueError("pick a table first")
-                try: sql, why, notes = ask(req.get("question", ""), req["table"], req.get("agg"))
+                t = req.get("table", "")
+                if t not in META: raise ValueError("No file is loaded yet. Drop a file above first." if not t else f'No table named "{t}" is loaded. Pick one from the tables list.')
+                try: sql, why, notes = ask(req.get("question", ""), t, req.get("agg"))
                 except NeedAgg as e:
                     return self._send(200, {"choose": ["SUM", "AVG", "COUNT"], "measure": str(e), "explanation": f'Do you want the total, the average, or the number of rows for "{e}"? I will not guess.'})
                 r = run_sql(sql); r.update(sql=sql, explanation=why, notes=notes)
