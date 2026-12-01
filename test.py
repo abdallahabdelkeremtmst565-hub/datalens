@@ -531,4 +531,50 @@ class DecimalCommaTests(unittest.TestCase):
         t = d.ingest("k.csv", b"a;n\nx;1,234\ny;2,345\n")[0]
         self.assertEqual(d.META[t]["cols"][1]["type"], "INTEGER")
         self.assertFalse(any("decimal comma" in n for n in d.META[t]["notes"]))
+class LoadHardeningTests(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def test_concurrent_same_name_uploads_all_succeed(self):
+        import threading
+        errs = []
+        def up():
+            try: d.ingest("sales.csv", b"a,b\n1,2\n3,4\n")
+            except Exception as e: errs.append(str(e))
+        ts = [threading.Thread(target=up) for _ in range(20)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(errs, []); self.assertEqual(len(d.META), 20)
+    def test_tight_loop_query_is_time_limited(self):
+        import time
+        old = d.QUERY_SECONDS; d.QUERY_SECONDS = 0.3
+        try:
+            t0 = time.time()
+            with self.assertRaises(ValueError): d.run_sql("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT max(x) FROM c")
+            self.assertLess(time.time() - t0, 5)
+        finally: d.QUERY_SECONDS = old
+    def test_profile_tiny_average_is_not_zero(self):
+        t = d.ingest("tiny.csv", b"x\n0.0000123\n0.0000456\n")[0]
+        avg = [c for c in d.profile(t) if c["name"] == "x"][0]["avg"]
+        self.assertNotEqual(avg, 0); self.assertAlmostEqual(float(avg), 0.00002895)
+
+class UploadLimitTests(HTTPTests):
+    def test_upload_semaphore_returns_503_with_retry_after(self):
+        a = {"Authorization": "Bearer tok123"}
+        for _ in range(3): self.srv._uploads.acquire()   # exhaust the upload slots
+        try:
+            st, body = self.req("POST", "/api/upload", b"a\n1\n", {**a, "X-Filename": "q.csv"})
+            self.assertEqual(st, 503)
+        finally:
+            for _ in range(3): self.srv._uploads.release()
+        st, body = self.req("POST", "/api/upload", b"a\n1\n", {**a, "X-Filename": "q.csv"})
+        self.assertEqual(st, 200)   # slots free again
+    def test_413_closes_the_connection(self):
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port)); s.settimeout(5)
+        s.send(b"POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok123\r\nX-Filename: big.csv\r\nContent-Length: " + str(d.MAX_UPLOAD + 1).encode() + b"\r\n\r\n")
+        resp = s.recv(65536)
+        self.assertIn(b"413", resp.split(b"\r\n")[0]); self.assertIn(b"Connection: close", resp)
+        s.close()
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # the server survived
+
 if __name__ == "__main__": unittest.main()
