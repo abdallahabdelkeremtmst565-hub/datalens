@@ -8,9 +8,9 @@ Drop in a CSV, Excel, Word, PDF or JSON file. Browse it as a table, query it wit
 
 Most people with a spreadsheet and a question do not want to set up a database, a notebook or a paid AI service. DataLens merges three good ideas into one small tool (see [NOTICE.md](NOTICE.md)):
 
-- **File to table** (markitdown idea): `.csv .tsv .xlsx .docx .pdf .json` all become SQLite tables. Word tables become tables, Word and PDF text becomes a `text` table, every Excel sheet becomes its own table.
+- **File to table** (markitdown idea): `.csv .tsv .xlsx .docx .pdf .json` all become SQLite tables. Word tables become tables, Word and PDF text becomes a `text` table, every Excel sheet becomes its own table, and Excel date cells become ISO dates (not serial numbers).
 - **Browse and SQL** (Datasette idea): search, sort, page, CSV export, and a SQL console that is read-only at the SQLite authorizer level.
-- **Ask in English** (Vanna idea): "top 5 product by total revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. If you do not say total, average or count, it asks which you mean instead of guessing (one click). Rule-based, so it is free, instant and private. It is not an LLM and says so.
+- **Ask in English** (Vanna idea): "top 5 product by total revenue", "average units by region", "total revenue per month". It shows the SQL it wrote. If you do not say total, average or count, it asks which you mean instead of guessing (one click). Rule-based, so it is free, instant and private. It is not an LLM and says so. Matching words to columns is heuristic; the matched columns and the generated SQL are always shown, so check them before trusting an answer.
 
 Extras: **Joins** (suggests joins between files that share a column; generated placeholder columns like col_1 are never treated as join keys), bar/line chart switch, saved questions (kept in your browser only), a column **Profile** view (missing values, distinct counts, min/avg/max) and a **Markdown** view of any table.
 
@@ -20,6 +20,7 @@ Headers in any alphabet are kept as written (Arabic, accented Latin, CJK...). If
 
 ```
 python3 datalens.py sample/sales.csv        # Python 3.9+, no dependencies
+python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins tab links them on region
 # open http://127.0.0.1:8765
 ```
 
@@ -64,7 +65,7 @@ The sample data in `sample/sales.csv` is synthetic.
 
 ## Numbers are kept exact
 
-Whole numbers are stored as 64-bit integers, so `9007199254740993` stays `9007199254740993` (results send numbers above 2^53 to the browser as text, because JavaScript would round them). Decimals use floating point only when they fit in 15 significant digits. Anything a number type would change (IDs with leading zeros like `00123`, numbers beyond 64 bits, decimals with more than 15 digits) is kept as **text**, and the upload warning names the column. Text columns cannot be summed, so cast in SQL if you really want that.
+Whole numbers are stored as 64-bit integers, so `9007199254740993` stays `9007199254740993` (results send numbers above 2^53 to the browser as text, because JavaScript would round them). Decimals use floating point only when they fit in 15 significant digits. Anything a number type would change (IDs with leading zeros like `00123`, numbers beyond 64 bits, decimals with more than 15 digits) is kept as **text**, and the upload warning names the column. Text columns cannot be summed, so cast in SQL if you really want that. Both number locales are read (`1,234.56` and `1.234,56`), and the upload warning says when the decimal-comma form was used so you can check. Sums over decimal columns use exact decimal arithmetic (a `DSUM` aggregate, also available in the SQL console), so `0.1 + 0.2` totals `0.3`, not `0.30000000000000004`.
 
 ## Using it beyond your own machine
 
@@ -99,12 +100,12 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 ## Tests
 
 ```
-python3 test.py        # 52 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 61 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
 
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9, 3.10 and 3.12 with poppler installed so the PDF tests run there too.
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9, 3.10, 3.12 and 3.13 with poppler installed so the PDF tests run there too, and a separate job runs the browser end-to-end test in headless Chrome.
 
 ## License
 
