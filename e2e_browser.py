@@ -1,14 +1,23 @@
 # Real-browser smoke test for the UI under the strict CSP. Needs Chrome and `pip install websocket-client`.
 # Usage: python3 e2e_browser.py   (prints PASS/FAIL per behaviour, exits 1 on any FAIL)
-import json, subprocess, time, urllib.request, websocket, sys, os, base64
+import json, subprocess, time, urllib.request, websocket, sys, os, base64, shutil, tempfile
 port = 9333
-proc = subprocess.Popen(["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", f"--remote-debugging-port={port}", "--window-size=1200,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+chrome = next((shutil.which(c) for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if shutil.which(c)), None)
+if not chrome: sys.exit("no Chrome/Chromium binary found (tried google-chrome, google-chrome-stable, chromium, chromium-browser)")
+print("browser:", chrome, "-", subprocess.run([chrome, "--version"], capture_output=True, text=True).stdout.strip())
+chrome_log = tempfile.NamedTemporaryFile(mode="w+", prefix="e2e-chrome-", suffix=".log", delete=False)   # stderr lands here and is shown if the connect fails
+profile = tempfile.mkdtemp(prefix="e2e-chrome-profile-")   # a fresh profile: no leftover state from earlier runs
+proc = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", f"--remote-debugging-port={port}", f"--user-data-dir={profile}", "--window-size=1200,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=chrome_log)
 srv = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "datalens.py"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample/sales.csv")], env={**os.environ, "PORT": "8791"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def chrome_failed(msg):
+    chrome_log.seek(0); err = chrome_log.read().strip()
+    sys.exit(msg + (f"\nChrome exited with {proc.poll()}." if proc.poll() is not None else "") + ("\nChrome stderr:\n" + err[-3000:] if err else ""))
 deadline = time.time() + 15   # slow CI runners: poll Chrome's debug port instead of a fixed sleep
 while True:
     try: tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json")); break
     except Exception:
-        if time.time() > deadline: raise
+        if proc.poll() is not None: chrome_failed("Chrome died before its debug port opened.")
+        if time.time() > deadline: chrome_failed("Chrome's debug port never opened within 15s.")
         time.sleep(0.25)
 ws = websocket.create_connection([t for t in tabs if t["type"] == "page"][0]["webSocketDebuggerUrl"]); ws.settimeout(5)
 n = 0; problems = []
