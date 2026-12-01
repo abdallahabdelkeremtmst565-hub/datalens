@@ -58,8 +58,10 @@ def rows_from_csv(data):
             if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width): out.append([c[:5000] for c in r[:MAX_COLS]])
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
-    if out and len(out[0]) >= MAX_COLS: out.note += f" Only the first {MAX_COLS} columns were loaded."
-    if len(out) < seen: out.note += f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    nn = []
+    if out and len(out[0]) >= MAX_COLS: nn.append(f"Only the first {MAX_COLS} columns were loaded.")
+    if len(out) < seen: nn.append(f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    out.note = " ".join(nn)
     return out
 
 def safe_zip(data):
@@ -410,6 +412,7 @@ class H(BaseHTTPRequestHandler):
         p = u.path; qs = parse_qs(u.query)
         try:
             if p == "/": return self._send(200, _read("index.html"), "text/html")
+            if p == "/favicon.ico": return self._send(204, b"", "image/x-icon")
             if p in ("/app.js", "/app.css"): return self._send(200, _read(p[1:]), "text/javascript" if p.endswith("js") else "text/css")
             if p == "/api/joins": return self._send(200, join_hints())
             if p == "/api/tables": return self._send(200, [{"name": k, **v} for k, v in META.items()])
