@@ -23,12 +23,12 @@ class T(unittest.TestCase):
     def test_csv_types_and_names(self):
         t = d.ingest("My Data.csv", b"Region Name,Amount $\nA,1\nB,2\nA,3\n")[0]
         self.assertEqual(t, "my_data"); self.assertEqual([c["name"] for c in d.META[t]["cols"]], ["region_name", "amount"])
-        self.assertEqual(d.META[t]["cols"][1]["type"], "REAL")
+        self.assertEqual(d.META[t]["cols"][1]["type"], "INTEGER")
     def test_ask_group(self):
         t = d.ingest("s.csv", b"region,amount\nA,1\nB,5\nA,3\n")[0]
         sql, _, _n = d.ask("total amount by region", t); self.assertEqual(d.run_sql(sql)["rows"][0], ("B", 5.0) if False else d.run_sql(sql)["rows"][0])
-        self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 4.0, "B": 5.0})
-        sql, _, _n = d.ask("top 1 region by amount", t); self.assertEqual(d.run_sql(sql)["rows"], [("B", 5.0)])
+        self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 4, "B": 5})
+        sql, _, _n = d.ask("top 1 region by total amount", t); self.assertEqual(d.run_sql(sql)["rows"], [("B", 5.0)])
     def test_docx(self):
         names = d.ingest("r.docx", make_docx()); self.assertIn("r_table_1", names)
         self.assertEqual(d.run_sql('SELECT SUM(qty) FROM r_table_1')["rows"][0][0], 8.0)
@@ -83,7 +83,7 @@ class T(unittest.TestCase):
         self.assertTrue(d.META[t]["notes"]); self.assertEqual(d.run_sql(f"select count(*) from {t}")["rows"][0][0], 200000)
     def test_ambiguity_notes(self):
         t = d.ingest("m.csv", b"region,sales,cost\nA,1,2\nB,3,4\n")[0]
-        _, _, notes = d.ask("top 2 region by margin", t); self.assertTrue(any("No number column" in n for n in notes))
+        _, _, notes = d.ask("top 2 region by total margin", t); self.assertTrue(any("No number column" in n for n in notes))
     def _xlsx(self, sheet_xml, shared=None):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
         z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
@@ -124,7 +124,7 @@ class T(unittest.TestCase):
         t = d.ingest("s.csv", b"region,amount\nA,10\nA,20\nB,5\n")[0]
         for q in ["count by region", "how many rows per region", "number of orders by region"]:
             sql, _, _n = d.ask(q, t); self.assertIn("COUNT(*)", sql, q); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 2, "B": 1}, q)
-        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 30.0, "B": 5.0})
+        sql, _, _n = d.ask("total amount by region", t); self.assertEqual(dict(d.run_sql(sql)["rows"]), {"A": 30, "B": 5})
     def test_truncated_flag_is_correct(self):
         t = d.ingest("big.csv", b"a\n" + b"1\n" * 6001)[0]
         r = d.run_sql(f"select * from {t}"); self.assertEqual(len(r["rows"]), 5000); self.assertTrue(r["truncated"])
@@ -175,6 +175,49 @@ class Release(unittest.TestCase):
                 with self.assertRaises(ValueError): d.ingest(n, b"x" * 500)
         finally: d.MAX_INPUT = old
 
+class Precision(unittest.TestCase):
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+    def test_big_integers_stay_exact(self):
+        t = d.ingest("ids.csv", b"id,n\n9007199254740993,1\n9007199254740995,2\n")[0]
+        self.assertEqual(d.META[t]["cols"][0]["type"], "INTEGER")
+        rows = d.run_sql(f"select id from {t} order by id")["rows"]; self.assertEqual(rows, [("9007199254740993",), ("9007199254740995",)])   # text on the wire, JS would round
+        self.assertIn("9007199254740993", d.to_csv(t))
+        self.assertEqual(d.DB.execute(f"select id from {t} order by id").fetchone()[0], 9007199254740993)
+    def test_exactness_guards(self):
+        t = d.ingest("x.csv", b"huge,zip,dec,money\n9223372036854775808,00123,0.12345678901234567890,\"$1,234.50\"\n1,00456,0.5,10\n")[0]
+        ty = {c["name"]: c["type"] for c in d.META[t]["cols"]}
+        self.assertEqual(ty, {"huge": "TEXT", "zip": "TEXT", "dec": "TEXT", "money": "REAL"})
+        self.assertEqual(d.run_sql(f"select zip, dec from {t}")["rows"][0], ("00123", "0.12345678901234567890"))
+        self.assertTrue(any("kept as text" in n for n in d.META[t]["notes"]))
+    def test_integer_math_exact(self):
+        t = d.ingest("m.csv", b"a\n9007199254740993\n1\n")[0]
+        self.assertEqual(d.run_sql(f"select sum(a) from {t}")["rows"][0][0], "9007199254740994")
+    def test_ask_never_assumes_sum(self):
+        t = d.ingest("s.csv", b"region,amount\nA,10\nA,20\nB,5\n")[0]
+        with self.assertRaises(d.NeedAgg): d.ask("amount by region", t)
+        with self.assertRaises(d.NeedAgg): d.ask("top 3 region by amount", t)
+        self.assertEqual(dict(d.run_sql(d.ask("amount by region", t, "AVG")[0])["rows"]), {"A": 15.0, "B": 5.0})
+        self.assertEqual(dict(d.run_sql(d.ask("amount by region", t, "COUNT")[0])["rows"]), {"A": 2, "B": 1})
+        self.assertEqual(dict(d.run_sql(d.ask("average amount by region", t)[0])["rows"]), {"A": 15.0, "B": 5.0})   # explicit word, no question
+    def test_markdown_truncation_is_stated(self):
+        t = d.ingest("m.csv", b"a\n" + b"x\n" * 205)[0]
+        text, total, shown = d.to_markdown(t); self.assertEqual((total, shown), (205, 200)); self.assertIn("first 200 of 205 rows", text)
+        full, total, shown = d.to_markdown(t, limit=200000); self.assertEqual(shown, 205); self.assertNotIn("Showing the first", full)
+    def test_function_level_input_caps(self):
+        old = d.MAX_INPUT; d.MAX_INPUT = 100
+        try:
+            for fn in (d.rows_from_csv, d.tables_from_xlsx, d.tables_from_docx, d.tables_from_pdf, d.tables_from_json, d.safe_zip):
+                with self.assertRaises(ValueError, msg=fn.__name__): fn(b"x" * 500)
+        finally: d.MAX_INPUT = old
+    @unittest.skipUnless(HAVE_PDFTOTEXT, "pdftotext (poppler) not installed")
+    def test_pdf_output_bounded_in_direct_call(self):
+        old = d.MAX_PDF_BYTES; d.MAX_PDF_BYTES = 200
+        try: t = d.tables_from_pdf(make_pdf([f"line number {i} with some padding text" for i in range(60)]))["text"]
+        finally: d.MAX_PDF_BYTES = old
+        self.assertIn("cut after", t.note); self.assertLess(len(t), 40)
+
 class HTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -205,6 +248,14 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/table/nope", headers=a)[0], 404)
         self.assertEqual(self.req("GET", "/api/table/s?limit=abc", headers=a)[0], 400)
         self.assertEqual(self.req("POST", "/api/sql", '{"sql":"select 1"}', {**a, "Content-Length": "-5"})[0], 400)
+    def test_api_ask_asks_before_assuming_and_markdown_export(self):
+        a = {"Authorization": "Bearer tok123"}
+        st, body = self.req("POST", "/api/ask", json.dumps({"table": "s", "question": "amount by region"}), a); j = json.loads(body)
+        self.assertEqual(st, 200); self.assertEqual(j["choose"], ["SUM", "AVG", "COUNT"]); self.assertNotIn("rows", j)
+        st, body = self.req("POST", "/api/ask", json.dumps({"table": "s", "question": "amount by region", "agg": "SUM"}), a); self.assertEqual(json.loads(body)["rows"][0][0], "B")
+        self.assertEqual(self.req("POST", "/api/ask", json.dumps({"table": "s", "question": "amount by region", "agg": "DROP"}), a)[0], 400)
+        st, body = self.req("GET", "/api/md/s", headers=a); self.assertIn("truncated", json.loads(body))
+        self.assertEqual(self.req("GET", "/export/s.md", headers=a)[0], 200)
     def test_upload_size_limit(self):
         old = d.MAX_UPLOAD; d.MAX_UPLOAD = 10
         try: self.assertEqual(self.req("POST", "/api/upload", b"a,b\n" + b"1,2\n" * 20, {"Authorization": "Bearer tok123", "X-Filename": "big.csv"})[0], 413)
