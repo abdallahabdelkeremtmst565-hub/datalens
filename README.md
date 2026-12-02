@@ -2,7 +2,7 @@
 
 Drop in a CSV, Excel, Word, PDF or JSON file. Browse it as a table, query it with read-only SQL, ask a question in plain English, and see the answer as a chart. One Python file, no pip install, no account, nothing leaves your machine.
 
-![Light mode](docs/01-light-data.svg)
+![Light mode](docs/01-light-data.png)
 
 ## Why
 
@@ -29,7 +29,7 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | 8765 | Port |
-| `HOST` | 127.0.0.1 | Bind address. Any other value forces a token |
+| `HOST` | 127.0.0.1 | Bind address. A non-loopback address is REFUSED unless it has a token (generated if unset) and `BEHIND_PROXY=1` acknowledging the HTTPS proxy |
 | `TOKEN` | none | Require `Authorization: Bearer` or `/?token=` (sets a cookie) |
 | `MAX_UPLOAD_MB` | 20 | Upload size cap |
 
@@ -37,19 +37,19 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 
 | Ask, dark | SQL, light |
 |---|---|
-| ![](docs/02-dark-ask.svg) | ![](docs/03-light-sql.svg) |
+| ![](docs/02-dark-ask.png) | ![](docs/03-light-sql.png) |
 
 | Profile, dark | Mobile ask | Mobile dark |
 |---|---|---|
-| ![](docs/04-dark-profile.svg) | ![](docs/05-mobile-ask.svg) | ![](docs/06-mobile-dark-data.svg) |
+| ![](docs/04-dark-profile.png) | ![](docs/05-mobile-ask.png) | ![](docs/06-mobile-dark-data.png) |
 
 If you do not say total, average or count, it asks first:
 
-![](docs/07-ask-check-note.svg)
+![](docs/07-ask-check-note.png)
 
 Line chart in dark mode:
 
-![](docs/08-dark-line-chart.svg)
+![](docs/08-dark-line-chart.png)
 
 The sample data in `sample/sales.csv` is synthetic.
 
@@ -84,7 +84,7 @@ The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to anothe
    }
    ```
    Then start DataLens with `TOKEN=... ALLOWED_HOSTS=data.example.com COOKIE_SECURE=1 python3 datalens.py`. `COOKIE_SECURE=1` marks the login cookie HTTPS-only.
-3. Do not bind `HOST=0.0.0.0` on the open internet without a proxy.
+3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated and printed when `TOKEN` is unset).
 
 Per-user isolation is **not supported**: one process holds one dataset behind one token. If two people need separate data, run two instances on two ports with two tokens.
 
@@ -94,7 +94,7 @@ DataLens is a single-user tool. There is **no rate limiting, no accounts and no 
 
 ## Limits
 
-- Files are cut at 200,000 rows, 2,000,000 cells and 1,000 columns, cells at 5,000 characters, and inputs over 50 MB are refused. Every cut shows a yellow warning (nothing is cut silently).
+- Files are cut at 200,000 rows, 2,000,000 cells and 1,000 columns, cells at 5,000 characters, and inputs over 50 MB are refused. Every cut shows a yellow warning (nothing is cut silently). Loading stops at the first row that does not fit the budget, so the "first N of M rows" warning always describes an exact prefix.
 - Speed, measured on an ordinary Linux container with Python 3.10: a 64,000-row, 4-column CSV loads in about 0.45 s, and a grouped total over it answers in about 0.08 s. Loading parses and types every value once, so bigger files cost mostly load time.
 - When a plain-English question is ambiguous (several matching columns, or no match), the answer shows a yellow "Check:" note saying which column it picked. Read the SQL before trusting the number.
 
