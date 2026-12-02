@@ -1,8 +1,8 @@
 # DataLens
 
-Drop in a CSV, Excel, Word, PDF or JSON file. Browse it as a table, query it with read-only SQL, ask a question in plain English, and see the answer as a chart. One Python file, no pip install, no account, nothing leaves your machine.
+Drop in a CSV, Excel, Word, PDF or JSON file. Browse it as a table, query it with read-only SQL, ask a question in plain English, and see the answer as a chart. Two Python files (`datalens.py` + the shared `numparse.py` number parser), no pip install, no account, nothing leaves your machine. (PDF text is read with `pdftotext` from poppler - install it first, see below.)
 
-![Light mode](docs/01-light-data.png)
+![Light mode](docs/01-light-data.svg)
 
 ## Why
 
@@ -29,7 +29,7 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | 8765 | Port |
-| `HOST` | 127.0.0.1 | Bind address. A non-loopback address is REFUSED unless it has a token (generated if unset) and `BEHIND_PROXY=1` acknowledging the HTTPS proxy |
+| `HOST` | 127.0.0.1 | Bind address. A non-loopback address is REFUSED unless it has a token and `BEHIND_PROXY=1` acknowledging the HTTPS proxy. A generated token is written to `.datalens-token` (0600 permissions), never printed |
 | `TOKEN` | none | Require `Authorization: Bearer` or `/?token=` (sets a cookie) |
 | `MAX_UPLOAD_MB` | 20 | Upload size cap |
 
@@ -37,19 +37,19 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 
 | Ask, dark | SQL, light |
 |---|---|
-| ![](docs/02-dark-ask.png) | ![](docs/03-light-sql.png) |
+| ![](docs/02-dark-ask.svg) | ![](docs/03-light-sql.svg) |
 
 | Profile, dark | Mobile ask | Mobile dark |
 |---|---|---|
-| ![](docs/04-dark-profile.png) | ![](docs/05-mobile-ask.png) | ![](docs/06-mobile-dark-data.png) |
+| ![](docs/04-dark-profile.svg) | ![](docs/05-mobile-ask.svg) | ![](docs/06-mobile-dark-data.svg) |
 
 If you do not say total, average or count, it asks first:
 
-![](docs/07-ask-check-note.png)
+![](docs/07-ask-check-note.svg)
 
 Line chart in dark mode:
 
-![](docs/08-dark-line-chart.png)
+![](docs/08-dark-line-chart.svg)
 
 The sample data in `sample/sales.csv` is synthetic.
 
@@ -84,7 +84,9 @@ The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to anothe
    }
    ```
    Then start DataLens with `TOKEN=... ALLOWED_HOSTS=data.example.com COOKIE_SECURE=1 python3 datalens.py`. `COOKIE_SECURE=1` marks the login cookie HTTPS-only.
-3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated and printed when `TOKEN` is unset).
+3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated when `TOKEN` is unset, and written to `.datalens-token` with 0600 permissions - never printed to the logs). Failed token attempts are rate limited (10 per 10 minutes per IP, then 429).
+
+One shared dataset: remote mode has no accounts and no per-user isolation. Everyone with the token sees every uploaded file, and uploads replace the same shared tables. It is single-tenant by design; do not share one instance between people.
 
 Per-user isolation is **not supported**: one process holds one dataset behind one token. If two people need separate data, run two instances on two ports with two tokens.
 
