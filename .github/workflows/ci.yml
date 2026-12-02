@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y poppler-utils
           pip install openpyxl
       - name: Run all tests (large input, spreadsheet, PDF, HTTP, hostile input)
-        run: python -m unittest -v test
+        run: python -m unittest -v test test_hard test_numparse test_numparse_diff   # the standalone suites run too, not only the main suite
   browser:
     runs-on: ubuntu-24.04   # google-chrome is preinstalled on the runner
     steps:
