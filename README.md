@@ -94,7 +94,7 @@ One shared dataset, stated up front: remote mode has no accounts and no per-user
 - Run DataLens on `127.0.0.1` with `TOKEN=...` (or the generated `.datalens-token`), let the proxy terminate TLS, and set `BEHIND_PROXY=1` plus `ALLOWED_HOSTS=` your public host name.
 - **Logging in:** the two routes that keep the token out of every URL are `Authorization: Bearer <token>` (API use) and the login form at `/` (paste the token; it sets an `HttpOnly; SameSite=Strict` session cookie without the token ever appearing in a URL). One-time `https://host/?token=...` links exist but are OFF by default (`ALLOW_URL_TOKEN=1` enables them): they redirect to the clean `/` with the same cookie, yet the first URL itself can still reach proxy and access logs. Sessions expire after 12 hours and `POST /logout` revokes them; the cookie carries a session id, never the token itself.
 - With `BEHIND_PROXY=1` and `X-Forwarded-Proto: https` from the proxy, the cookie gets the `Secure` attribute automatically; `COOKIE_SECURE=1` forces it. Without TLS the flag is never set, so local use keeps working.
-- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then a lockout where even a correct token gets 429 until the window expires), but behind a proxy that bucket is shared - every visitor arrives from the proxy's IP, so one attacker's lockout also blocks the legitimate user. Real request rate limiting belongs to the proxy (the Caddy example above). Real request rate limiting belongs to the proxy (the Caddy example above).
+- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then a lockout where even a correct token gets 429 until the window expires). Only a wrong credential that was actually presented counts - a bare request with no token at all never touches the bucket, so an unauthenticated crawler cannot trigger a lockout. With `BEHIND_PROXY=1` the bucket is still shared: every visitor arrives from the proxy's IP, so ten wrong-token guesses by anyone behind that proxy lock out every visitor behind it until the window expires. Real request rate limiting belongs to the proxy (the Caddy example above).
 
 One shared dataset: remote mode has no accounts and no per-user isolation. Everyone with the token sees every uploaded file, and uploads replace the same shared tables. It is single-tenant by design; do not share one instance between people.
 
@@ -117,7 +117,7 @@ DataLens is a single-user tool. There is a **failed-auth throttle only** (10 fai
 ## Tests
 
 ```
-python3 test.py        # 70 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
+python3 test.py        # 206 checks, including an HTTP suite (token, Host/Origin, size limit, hostile input); the xlsx check needs openpyxl only to build its test file
 ```
 
 Browser smoke test (needs Chrome and `pip install websocket-client`): `python3 e2e_browser.py` drives the real UI under the strict CSP (sort, search, theme, Ask, charts, saved questions, SQL block, Profile, Markdown, upload, drag and drop) and fails on any script or CSP error.
