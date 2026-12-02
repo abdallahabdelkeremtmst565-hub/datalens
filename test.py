@@ -779,4 +779,178 @@ class SafeSumTests(unittest.TestCase):
             self.assertEqual(r["rows"][0][0], 1.8446744073709552e19)
         finally: d._SUM_OVERFLOW_NULL = old
 
+class PallyV013(unittest.TestCase):
+    """Pally v0.19.12 (8.0): cell-budget loads must be a true prefix (no skip-then-load), and non-loopback
+    binds must be refused without an explicit secure config."""
+
+    def test_skip_then_load_never_happens(self):   # rows_from_csv unit-level
+        old = d.MAX_CELLS; d.MAX_CELLS = 5
+        try:
+            g = d.rows_from_csv(b"a,b\n1,2\n3,4,5\n6,7\n")   # row 3 (3 cells) blows the budget, row 4 is small
+            self.assertEqual(len(g), 2, "the small row after the wide one must NOT load")   # header + first data row only
+            self.assertIn("first 1 of 3", g.note)   # exact prefix, exact counts
+        finally: d.MAX_CELLS = old
+
+    def test_bind_guard(self):
+        old_tok, old_env = d.TOKEN, dict(os.environ)
+        old_hosts = set(d.ALLOWED_HOSTS)
+        try:
+            d.TOKEN = ""
+            self.assertFalse(d.check_bind("127.0.0.1")); self.assertEqual(d.TOKEN, "")   # loopback needs nothing
+            self.assertFalse(d.check_bind("::1")); self.assertFalse(d.check_bind("localhost"))
+            os.environ.pop("BEHIND_PROXY", None)
+            with self.assertRaises(SystemExit) as cm:
+                d.check_bind("0.0.0.0")   # no proxy acknowledgment: refuse
+            self.assertIn("BEHIND_PROXY=1", str(cm.exception)); self.assertEqual(d.TOKEN, "")   # no token printed before the refusal
+            os.environ["BEHIND_PROXY"] = "1"
+            self.assertTrue(d.check_bind("0.0.0.0")); self.assertTrue(d.TOKEN)   # acknowledged: token generated
+            self.assertIn("0.0.0.0", d.ALLOWED_HOSTS)
+            d.TOKEN = "mine"; self.assertTrue(d.check_bind("10.0.0.5")); self.assertEqual(d.TOKEN, "mine")
+        finally:
+            d.TOKEN = old_tok; os.environ.clear(); os.environ.update(old_env); d.ALLOWED_HOSTS.clear(); d.ALLOWED_HOSTS.update(old_hosts)
+
+
+class PallyV013HTTP(HTTPTests):
+    """The skip-then-load regression through the real upload path (Pally item 2)."""
+
+    def test_upload_with_oversize_row_loads_only_a_prefix(self):
+        old = d.MAX_CELLS; d.MAX_CELLS = 5
+        try:
+            a = {"Authorization": "Bearer tok123"}
+            st, body = self.req("POST", "/api/upload", b"a,b\n1,2\n3,4,5\n6,7\n", {**a, "X-Filename": "rag.csv"})
+            self.assertEqual(st, 200)
+            name = json.loads(body)["tables"][0]
+            st, body = self.req("GET", "/api/table/" + name, headers=a)
+            rows = json.loads(body)["rows"]
+            self.assertEqual(rows, [[1, 2]], rows)   # the row after the budget blowout must NOT appear (numbers come back parsed)
+            st, body = self.req("GET", "/api/tables", headers=a)
+            notes = next(t["notes"] for t in json.loads(body) if t["name"] == name)
+            self.assertTrue(any("first 1 of 3" in n for n in notes), notes)
+        finally:
+            d.MAX_CELLS = old; d.META.pop("rag", None)
+
+
+class FuzzZipAndIpv6(unittest.TestCase):
+    def test_docx_cell_without_row_does_not_crash(self):   # fuzz find: <w:tc> outside <w:tr> hit None.append
+        W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tc><w:p><w:r><w:t>orphan</w:t></w:r></w:p></w:tc><w:tr><w:tc><w:p><w:r><w:t>kept</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        b.seek(0)
+        t = d.convert("d.docx", b.getvalue())
+        rows = list(next(iter(t.values())))
+        self.assertIn(["kept"], rows); self.assertNotIn(["orphan"], rows)   # the orphan cell is dropped, the real row survives
+
+    @staticmethod
+    def _corrupt_xlsx(kind):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", "<workbook/>"); z.writestr("xl/worksheets/sheet1.xml", "<worksheet>" + "x" * 200 + "</worksheet>")
+        raw = bytearray(b.getvalue()); loc = raw.find(b"PK\x03\x04"); cen = raw.find(b"PK\x01\x02")
+        if kind == "method": raw[loc + 8] = 99; raw[cen + 10] = 99
+        elif kind == "encrypted": raw[loc + 6] |= 1; raw[cen + 8] |= 1
+        else:
+            hdr_end = loc + 30 + int.from_bytes(raw[loc + 26:loc + 28], "little") + int.from_bytes(raw[loc + 28:loc + 30], "little")
+            size = int.from_bytes(raw[loc + 18:loc + 22], "little")
+            for i in range(hdr_end, min(hdr_end + size, len(raw))): raw[i] ^= 0xFF
+        return bytes(raw)
+
+    def test_json_scalar_cells_are_text_like_every_loader(self):   # same fuzz find as reportkit
+        g = d.convert("f.json", b'[{"":1}]')["data"]
+        for row in g:
+            for c in row: self.assertIsInstance(c, str, repr(c))
+    def test_hostile_zip_containers_are_clean_value_errors(self):   # fuzz.py find: zip-layer errors escaped convert()
+        for kind in ("method", "encrypted", "deflate"):
+            with self.assertRaises(ValueError, msg=kind) as cm: d.convert("f.xlsx", self._corrupt_xlsx(kind))
+            self.assertIn("not a supported", str(cm.exception), kind)
+
+    def test_ipv6_bind_uses_inet6(self):
+        try:
+            srv = d.Srv(("::1", 0), d.H)
+        except OSError:
+            self.skipTest("IPv6 unavailable on this host")   # the guard is the address_family pick; exercised where IPv6 exists
+        else:
+            import socket
+            self.assertEqual(srv.address_family, socket.AF_INET6)
+            srv.server_close()
+
+
+class V0195(unittest.TestCase):
+    """Cyber v0.19.14 round: merged Srv.__init__ (dead-code guard) + CLI per-file resilience."""
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+
+    def test_srv_address_family_not_dead(self):
+        import socket
+        class _H:   # never instantiated: bind_and_activate=False means no socket work at all
+            pass
+        v6 = d.Srv(("::1", 0), _H, bind_and_activate=False)
+        try:
+            self.assertEqual(v6.address_family, socket.AF_INET6)   # fails if a second __init__ ever overrides the merged one again
+        finally: v6.server_close()
+        v4 = d.Srv(("127.0.0.1", 0), _H, bind_and_activate=False)
+        try:
+            self.assertEqual(v4.address_family, socket.AF_INET)
+        finally: v4.server_close()
+        self.assertTrue(hasattr(v6, "_busy") and hasattr(v6, "_uploads"))   # the semaphore half survived the merge
+
+    def test_cli_hostile_container_skips_and_continues(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            bad = os.path.join(td, "evil.zip"); open(bad, "wb").write(b"PK\x03\x04" + b"\x00" * 40)   # not a real zip
+            good = os.path.join(td, "ok.csv"); open(good, "w").write("a,b\n1,2\n")
+            missing = os.path.join(td, "gone.csv")
+            out = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stdout(out):
+                d.ingest_argv([bad, missing, good])
+            lines = out.getvalue().splitlines()
+            self.assertTrue(any(l.startswith("skipped") and "evil.zip" in l for l in lines), lines)
+            self.assertTrue(any(l.startswith("skipped") and "gone.csv" in l for l in lines), lines)
+            self.assertTrue(any(l.startswith("loaded") and "ok" in l for l in lines), lines)   # the file after the bad ones still loaded
+            self.assertIn("ok", [t.rsplit("_", 0)[0] for t in d.META] or d.META)
+
+    def test_cli_read_capped_when_file_grows(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            big = os.path.join(td, "big.csv")
+            with open(big, "wb") as f: f.truncate(d.MAX_INPUT + 1)
+            real_getsize = os.path.getsize
+            os.path.getsize = lambda p: 1 if p == big else real_getsize(p)
+            try:
+                out = io.StringIO()
+                import contextlib
+                with contextlib.redirect_stdout(out):
+                    d.ingest_argv([big])
+            finally: os.path.getsize = real_getsize
+            self.assertIn("skipped", out.getvalue())
+
+class V0196(unittest.TestCase):
+    """Cyber v0.19.15: a smashed central directory raises BadZipFile, not ValueError - it must skip, not abort."""
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+
+    def test_smashed_central_directory_skips_and_continues(self):
+        import tempfile, zipfile as zf, contextlib
+        with tempfile.TemporaryDirectory() as td:
+            good = os.path.join(td, "ok.csv"); open(good, "w").write("a,b\n1,2\n")
+            b = io.BytesIO()
+            with zf.ZipFile(b, "w") as z: z.writestr("doc.xml", "x" * 100)
+            raw = b.getvalue()
+            i = raw.rfind(b"PK\x05\x06")   # end of central directory record
+            assert i > 0
+            bad = os.path.join(td, "bad.xlsx"); open(bad, "wb").write(raw[:i + 8])   # central directory smashed by truncation
+            try:
+                zf.ZipFile(bad).namelist(); raised = None
+            except Exception as e: raised = type(e).__name__
+            self.assertEqual(raised, "BadZipFile")   # the fixture really hits BadZipFile, not ValueError
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                d.ingest_argv([bad, good])
+            lines = out.getvalue().splitlines()
+            self.assertTrue(any(l.startswith("skipped") and "bad.xlsx" in l for l in lines), lines)
+            self.assertTrue(any(l.startswith("loaded") for l in lines), lines)   # the file after it still loaded
+
 if __name__ == "__main__": unittest.main()
