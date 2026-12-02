@@ -259,7 +259,7 @@ class T(unittest.TestCase):
         finally:
             sys.argv, d.MAX_INPUT, d.MAX_TOTAL_INPUT, d.Srv, _ = old
             resource.setrlimit(resource.RLIMIT_AS, old[4]); os.unlink(f.name); os.unlink(f2.name)
-        self.assertIn("skipped", out); self.assertIn(os.path.basename(f2.name).split(".")[0], out)   # oversize rejected before any read, the small file still loaded
+        self.assertIn("skipped", out); self.assertIn(d.clean_name(os.path.basename(f2.name).split(".")[0]), out)   # compare against the SANITIZED table name: a random temp name ending in "_" loses it (clean_name strips trailing underscores)
     def test_dsum_aggregate_is_exact(self):
         t = d.ingest("m.csv", b"amount\n0.1\n0.2")[0]
         self.assertEqual(d.run_sql(f'SELECT DSUM("amount") FROM {t}')["rows"][0][0], 0.3)   # plain SUM gives 0.30000000000000004
