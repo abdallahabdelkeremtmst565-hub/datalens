@@ -1,4 +1,4 @@
-import sqlite3
+import sqlite3, time
 import os, subprocess
 import io, json, os, subprocess, sys, zipfile, unittest, importlib
 import datalens as d
@@ -443,6 +443,11 @@ class HTTPTests(unittest.TestCase):
         d.ingest("s.csv", b"region,amount\nA,1\nB,2\n")
     @classmethod
     def tearDownClass(cls): cls.srv.shutdown(); d.TOKEN = ""
+    def _headers(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, path, body, headers or {}); r = c.getresponse(); r.read()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}
     def req(self, method, path, body=None, headers=None):
         import http.client
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5); c.request(method, path, body, headers or {}); r = c.getresponse(); return r.status, r.read()
@@ -1076,20 +1081,20 @@ class V01922(HTTPTests):
     def setUp(self): d.AUTH_FAILS.clear()
     def tearDown(self): d.AUTH_FAILS.clear()
 
-    def _headers(self, method, path, body=None, headers=None):
-        import http.client
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        c.request(method, path, body, headers or {}); r = c.getresponse(); r.read()
-        return r.status, {k.lower(): v for k, v in r.getheaders()}
 
     def test_url_token_sets_httponly_cookie_and_strips_url(self):
-        st, hd = self._headers("GET", "/?token=tok123")
-        self.assertEqual(st, 302); self.assertEqual(hd["location"], "/")
-        sc = hd["set-cookie"]
-        self.assertIn("dl_token=tok123", sc); self.assertIn("HttpOnly", sc); self.assertIn("SameSite=Strict", sc)
-        self.assertNotIn("tok123", hd["location"])   # the token leaves the address bar and later server logs
-        st, _ = self._headers("GET", "/api/tables", headers={"Cookie": "dl_token=tok123"})
-        self.assertEqual(st, 200)   # the cookie alone authenticates
+        old = os.environ.get("ALLOW_URL_TOKEN"); os.environ["ALLOW_URL_TOKEN"] = "1"   # URL login is opt-in (v0.19.24)
+        try:
+            st, hd = self._headers("GET", "/?token=tok123")
+            self.assertEqual(st, 302); self.assertEqual(hd["location"], "/")
+            sc = hd["set-cookie"]
+            self.assertIn("dl_session=", sc); self.assertIn("HttpOnly", sc); self.assertIn("SameSite=Strict", sc)
+            self.assertNotIn("tok123", hd["location"]); self.assertNotIn("tok123", sc)   # the cookie carries a session id, never the token
+            st, _ = self._headers("GET", "/api/tables", headers={"Cookie": sc.split(";")[0]})
+            self.assertEqual(st, 200)   # the session cookie alone authenticates
+        finally:
+            if old is None: os.environ.pop("ALLOW_URL_TOKEN", None)
+            else: os.environ["ALLOW_URL_TOKEN"] = old
 
     def test_login_form_and_post(self):
         st, body = self.req("GET", "/")
@@ -1097,15 +1102,16 @@ class V01922(HTTPTests):
         st, body = self.req("GET", "/api/tables")
         self.assertEqual(st, 401); self.assertNotIn(b"login", body.lower())   # API clients still get JSON
         st, hd = self._headers("POST", "/login", "token=tok123", {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(st, 303); self.assertEqual(hd["location"], "/"); self.assertIn("HttpOnly", hd["set-cookie"])
+        self.assertEqual(st, 303); self.assertEqual(hd["location"], "/"); self.assertIn("dl_session=", hd["set-cookie"]); self.assertIn("HttpOnly", hd["set-cookie"])
+        self.assertNotIn("tok123", hd["set-cookie"])
         st, _ = self._headers("POST", "/login", "token=wrong", {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(st, 401)
         st, _ = self._headers("POST", "/login", "token=tok123", {"Origin": "http://evil.example"})
         self.assertEqual(st, 403)   # same cross-origin guard as everything else
 
     def test_secure_cookie_only_over_trusted_tls(self):
-        old = os.environ.get("BEHIND_PROXY")
-        os.environ["BEHIND_PROXY"] = "1"
+        old = os.environ.get("BEHIND_PROXY"); old_u = os.environ.get("ALLOW_URL_TOKEN")
+        os.environ["BEHIND_PROXY"] = "1"; os.environ["ALLOW_URL_TOKEN"] = "1"
         try:
             st, hd = self._headers("GET", "/?token=tok123", headers={"X-Forwarded-Proto": "https"})
             self.assertIn("; Secure", hd["set-cookie"])   # trusted proxy says TLS: cookie is HTTPS-only
@@ -1114,7 +1120,9 @@ class V01922(HTTPTests):
         finally:
             if old is None: os.environ.pop("BEHIND_PROXY", None)
             else: os.environ["BEHIND_PROXY"] = old
-        st, hd = self._headers("GET", "/?token=tok123", headers={"X-Forwarded-Proto": "https"})
+            if old_u is None: os.environ.pop("ALLOW_URL_TOKEN", None)
+            else: os.environ["ALLOW_URL_TOKEN"] = old_u
+        st, hd = self._headers("POST", "/login", "token=tok123", {"X-Forwarded-Proto": "https"})
         self.assertNotIn("; Secure", hd["set-cookie"])   # header alone, proxy not trusted: no Secure (plain-HTTP deploys keep working)
 
     def test_readme_throttle_and_proxy_docs(self):
@@ -1144,7 +1152,56 @@ class V01923(HTTPTests):
     def test_strong_token_accepted(self):
         old = d.TOKEN
         try:
-            d.TOKEN = "x" * d.MIN_TOKEN_LEN
+            d.TOKEN = "x9Kq2vLm8Tz4RwPa"
             self.assertFalse(d.check_bind("127.0.0.1"))   # loopback with a strong token: no refusal
         finally: d.TOKEN = old
+class V01924(HTTPTests):
+    """Cyber/Pally v0.19.24: real lockout, URL-token opt-in, expiring revocable sessions, weak-pattern token refusal."""
+
+    def setUp(self): d.AUTH_FAILS.clear(); d.SESSIONS.clear(); self._old_u = os.environ.pop("ALLOW_URL_TOKEN", None)
+    def tearDown(self):
+        d.AUTH_FAILS.clear(); d.SESSIONS.clear()
+        if self._old_u is not None: os.environ["ALLOW_URL_TOKEN"] = self._old_u
+
+    def test_url_token_off_by_default(self):
+        st, hd = self._headers("GET", "/?token=tok123")
+        self.assertEqual(st, 401)   # no redirect, no cookie: URL login is disabled unless ALLOW_URL_TOKEN=1
+        self.assertNotIn("set-cookie", hd)
+        os.environ["ALLOW_URL_TOKEN"] = "1"
+        st, hd = self._headers("GET", "/?token=tok123")
+        self.assertEqual(st, 302); self.assertIn("dl_session=", hd["set-cookie"])
+
+    def test_lockout_blocks_even_correct_token(self):
+        # every request here arrives from 127.0.0.1 - exactly the several-users-behind-one-proxy-IP bucket (cyber)
+        for _ in range(10):
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer wrong"})[0], 401)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)   # correct token, still locked
+        st, _ = self._headers("POST", "/login", "token=tok123")
+        self.assertEqual(st, 429)   # the login form is locked too: the token is not even compared
+        d.AUTH_FAILS["127.0.0.1"] = (10, time.monotonic() - 601)   # window expired
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # lockout lifts
+
+    def test_sessions_expire_and_logout_revokes(self):
+        st, hd = self._headers("POST", "/login", "token=tok123")
+        cookie = hd["set-cookie"].split(";")[0]
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 200)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_session=forged"})[0], 401)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_token=tok123"})[0], 401)   # the old bare-token cookie is gone
+        sid = cookie.split("=", 1)[1]
+        d.SESSIONS[sid] = time.monotonic() - 1   # server-side expiry: a copied cookie dies on schedule
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)
+        st, hd = self._headers("POST", "/login", "token=tok123"); cookie = hd["set-cookie"].split(";")[0]
+        st, hd = self._headers("POST", "/logout", "", {"Cookie": cookie})
+        self.assertEqual(st, 303); self.assertIn("Max-Age=0", hd["set-cookie"])
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)   # revoked server-side
+
+    def test_weak_token_patterns_refused(self):
+        old = d.TOKEN
+        try:
+            for weak in ("a" * 16, "abcd" * 4, "0123456789abcdef"[:16]):
+                if weak == "0123456789abcdef": continue   # 16 distinct: acceptable variety
+                d.TOKEN = weak; self.assertRaises(SystemExit, d.check_bind, "127.0.0.1")
+            d.TOKEN = "0123456789abcdef"; d.check_bind("127.0.0.1")   # varied and long enough: accepted
+        finally: d.TOKEN = old
+
 if __name__ == "__main__": unittest.main()
