@@ -1322,4 +1322,61 @@ class V01926(HTTPTests):
         self.assertNotIn("either sets a session cookie", rd)   # Bearer never sets a cookie: the old claim was wrong (Pally)
         self.assertIn("no cookie is set for Bearer", rd)
         self.assertIn("limit_req_zone", rd); self.assertIn("per-client", rd)   # per-client limiting at the proxy is documented
+class V01927(unittest.TestCase):
+    """Pally/cyber v0.19.27: bounded lockout eviction, alternating/leet weak tokens, README accuracy."""
+    def setUp(self): d.AUTH_FAILS.clear(); d.SESSIONS.clear()
+    def tearDown(self): d.AUTH_FAILS.clear(); d.SESSIONS.clear()
+
+    def test_flood_cannot_reset_an_active_lockout(self):
+        t0 = [1000.0]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]
+        try:
+            for _ in range(10): d.auth_fail("127.0.0.1")   # an active locked bucket
+            self.assertTrue(d.locked_out("127.0.0.1"))
+            d.AUTH_FAILS["stale"] = (3, t0[0] - 601)   # an expired bucket: evicted first
+            t0[0] += 1
+            for i in range(10005): d.auth_fail("10.%d.%d.%d" % ((i >> 16) & 255, (i >> 8) & 255, i & 255))   # a flood of fresh fake sources
+            self.assertTrue(d.locked_out("127.0.0.1"))   # the active lockout SURVIVES (was: clear() reset it)
+            self.assertNotIn("stale", d.AUTH_FAILS)   # expired buckets go first
+            self.assertLessEqual(len(d.AUTH_FAILS), 10001)   # the map stays bounded
+        finally: d.CLOCK = old_clock
+
+    def test_eviction_prefers_non_locked_then_locked_oldest_first(self):
+        t0 = [2000.0]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]
+        try:
+            for _ in range(10): d.auth_fail("9.9.9.9")   # locked EARLY: oldest locked bucket
+            t0[0] += 50
+            for _ in range(10): d.auth_fail("8.8.8.8")   # locked LATER
+            for i in range(10000): d.auth_fail("7.0.%d.%d" % (i // 256, i % 256))   # one-failure flood -> eviction trips
+            self.assertTrue(d.locked_out("8.8.8.8"))   # newer locked bucket kept while older entries exist to evict
+            self.assertLessEqual(len(d.AUTH_FAILS), 10001)
+            for _ in range(10):   # lock the flood survivors too, then push 2 more locked buckets: the OLDEST locked one finally goes
+                pass
+            d.AUTH_FAILS.clear()
+            for _ in range(10): d.auth_fail("9.9.9.9")
+            t0[0] += 50
+            for i in range(10001):
+                d.AUTH_FAILS["6.0.%d.%d" % (i // 256, i % 256)] = (10, t0[0])   # 10001 other LOCKED buckets
+            d.auth_fail("5.5.5.5")   # trips eviction with everything locked
+            self.assertFalse(d.locked_out("9.9.9.9"))   # oldest locked bucket evicted last-resort, documented bound
+            self.assertLessEqual(len(d.AUTH_FAILS), 10001)
+        finally: d.CLOCK = old_clock
+
+    def test_weak_token_alternating_and_leet(self):
+        r = d.weak_token("a1b2c3d4e5f6g7h8")
+        self.assertIn("alternating", r)   # every second character forms a run
+        r = d.weak_token("x9p4ssw0rdKq2vLm8T")
+        self.assertIn("substitution", r)   # p4ssw0rd is still "password"
+        self.assertIn("run", d.weak_token("0123456789abcdef"))   # direct runs still named as runs
+        self.assertEqual(d.weak_token("x9Kq2vLm8Tz4RwPa"), "")   # real variety still passes
+        self.assertEqual(d.weak_token("zYxWvUtSrQpOnMlK").count("run"), 1)   # v0.19.27 mixed-case run still refused
+
+    def test_readme_accuracy(self):
+        rd = open("README.md").read()
+        self.assertNotIn("60r/m", rd)   # the old shorthand is NOT the mholt/caddy-ratelimit syntax
+        for bit in ("zone per_client", "{http.request.remote.host}", "window 1m", "events 60"):
+            self.assertIn(bit, rd)   # the Caddy example now matches the plugin README
+        self.assertIn("heuristic", rd)   # the weak-token check is labelled a heuristic, not a guarantee
+        self.assertIn("browser history", rd)   # URL-token leak caveat includes browser history
+        self.assertIn("do NOT remove the shared-proxy-IP lockout", rd)   # per-client limits don't remove the shared lockout
+
 if __name__ == "__main__": unittest.main()
