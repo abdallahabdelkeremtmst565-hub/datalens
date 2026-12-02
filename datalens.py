@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.17"
+__version__ = "0.19.18"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -521,6 +521,7 @@ def ingest(filename, data, decimal="auto"):
     filename = os.path.basename(filename)[:120] or "upload"
     stem = os.path.splitext(filename)[0]; made = []
     for sheet, grid in convert(filename, data).items():
+        sheet = str(sheet).strip()   # a whitespace-only sheet name must not leave a dangling "_" on the table name
         made.append(load_table(f"{stem}_{sheet}" if sheet else stem, grid, decimal))
     return made
 
