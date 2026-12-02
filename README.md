@@ -30,7 +30,8 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 |---|---|---|
 | `PORT` | 8765 | Port |
 | `HOST` | 127.0.0.1 | Bind address. A non-loopback address is REFUSED unless it has a token and `BEHIND_PROXY=1` acknowledging the HTTPS proxy. A generated token is written to `.datalens-token` (0600 permissions), never printed |
-| `TOKEN` | none | Require `Authorization: Bearer` or `/?token=` (sets a cookie). A `TOKEN` you set yourself must be at least 16 characters - a weaker one is refused at startup |
+| `TOKEN` | none | Require `Authorization: Bearer` or the login form (either sets a session cookie). A `TOKEN` you set yourself must be at least 16 characters with real variety - short or repeated-pattern tokens are refused at startup |
+| `ALLOW_URL_TOKEN` | off | Set to `1` to allow one-time `/?token=` links (they set a session cookie and redirect to `/`). Off by default: prefer the login form or `Authorization: Bearer`, because the first `?token=` URL can reach proxy and access logs |
 | `MAX_UPLOAD_MB` | 20 | Upload size cap |
 
 ## Screenshots
@@ -84,16 +85,16 @@ The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to anothe
    }
    ```
    Then start DataLens with `TOKEN=... ALLOWED_HOSTS=data.example.com BEHIND_PROXY=1 python3 datalens.py`. When the trusted proxy forwards `X-Forwarded-Proto: https`, the login cookie is automatically marked `Secure` (HTTPS-only); `COOKIE_SECURE=1` forces that flag if your proxy does not forward the header. See the protected-proxy deployment section below.
-3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated when `TOKEN` is unset, and written to `.datalens-token` with 0600 permissions - never printed to the logs). Failed token attempts are rate limited (10 per 10 minutes per IP, then 429).
+3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated when `TOKEN` is unset, and written to `.datalens-token` with 0600 permissions - never printed to the logs). Failed token attempts are rate limited: 10 failures per 10 minutes from one IP locks that IP out until the window expires - during a lockout even a correct token gets 429 (the token is not even checked). Login sessions expire after 12 hours and can be revoked: `POST /logout` invalidates the session server-side and clears the cookie.
 
 ### Protected-proxy deployment
 
 One shared dataset, stated up front: remote mode has no accounts and no per-user isolation, so everyone who gets in sees and can overwrite the same tables. A protected deployment is one HTTPS proxy in front of one instance for one person or one trusting team - not a multi-user service.
 
 - Run DataLens on `127.0.0.1` with `TOKEN=...` (or the generated `.datalens-token`), let the proxy terminate TLS, and set `BEHIND_PROXY=1` plus `ALLOWED_HOSTS=` your public host name.
-- **Logging in:** opening `https://host/?token=...` once sets an `HttpOnly; SameSite=Strict` cookie and redirects to the clean `/`, so the token does not stay in the address bar, browser history or later server logs. The first URL itself can still reach proxy and access logs. Safer routes that keep the token out of every URL: send `Authorization: Bearer <token>` (API use), or open `/` and paste the token into the login form, which sets the same cookie without the token ever appearing in a URL.
+- **Logging in:** the two routes that keep the token out of every URL are `Authorization: Bearer <token>` (API use) and the login form at `/` (paste the token; it sets an `HttpOnly; SameSite=Strict` session cookie without the token ever appearing in a URL). One-time `https://host/?token=...` links exist but are OFF by default (`ALLOW_URL_TOKEN=1` enables them): they redirect to the clean `/` with the same cookie, yet the first URL itself can still reach proxy and access logs. Sessions expire after 12 hours and `POST /logout` revokes them; the cookie carries a session id, never the token itself.
 - With `BEHIND_PROXY=1` and `X-Forwarded-Proto: https` from the proxy, the cookie gets the `Secure` attribute automatically; `COOKIE_SECURE=1` forces it. Without TLS the flag is never set, so local use keeps working.
-- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then 429), but behind a proxy that bucket is shared - every visitor arrives from the proxy's IP. Real request rate limiting belongs to the proxy (the Caddy example above).
+- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then a lockout where even a correct token gets 429 until the window expires), but behind a proxy that bucket is shared - every visitor arrives from the proxy's IP, so one attacker's lockout also blocks the legitimate user. Real request rate limiting belongs to the proxy (the Caddy example above). Real request rate limiting belongs to the proxy (the Caddy example above).
 
 One shared dataset: remote mode has no accounts and no per-user isolation. Everyone with the token sees every uploaded file, and uploads replace the same shared tables. It is single-tenant by design; do not share one instance between people.
 
@@ -101,7 +102,7 @@ Per-user isolation is **not supported**: one process holds one dataset behind on
 
 ### Remote instances: what is not there
 
-DataLens is a single-user tool. There is a **failed-auth throttle only** (10 failed token attempts per 10 minutes per socket IP, then 429 - and behind a proxy that bucket is shared, since every visitor arrives from the proxy's IP), **no general rate limiting, no accounts and no per-user isolation**: everyone who has the token sees and can overwrite the same in-memory tables, and one shared token is the only gate. Do not host it as a multi-user service. If you expose it, put it behind a proxy that rate-limits and handles HTTPS.
+DataLens is a single-user tool. There is a **failed-auth throttle only** (10 failed token attempts per 10 minutes per socket IP, then a lockout with 429 even for a correct token until the window expires - and behind a proxy that bucket is shared, since every visitor arrives from the proxy's IP), **no general rate limiting, no accounts and no per-user isolation**: everyone who has the token sees and can overwrite the same in-memory tables, and one shared token is the only gate. Do not host it as a multi-user service. If you expose it, put it behind a proxy that rate-limits and handles HTTPS.
 
 ## Limits
 
