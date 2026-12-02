@@ -988,4 +988,84 @@ class NamingContract(unittest.TestCase):
         names = d.ingest("b2.xlsx", data)
         self.assertEqual(len(names), 1); self.assertFalse(names[0].endswith("_"), names)
 
+class V01920(unittest.TestCase):
+    """v0.19.20: the token never reaches the logs, auth failures are rate limited, README image links resolve."""
+
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+
+    def test_generated_token_goes_to_0600_file_not_logs(self):
+        import sys, os, io as _io, contextlib, stat
+        class FakeSrv:
+            def __init__(self, a, h): pass
+            def serve_forever(self): pass
+        old_env = {k: os.environ.get(k) for k in ("HOST", "BEHIND_PROXY", "TOKEN")}
+        old_srv, old_token, old_gen = d.Srv, d.TOKEN, getattr(d.check_bind, "generated", False)
+        os.environ["HOST"] = "0.0.0.0"; os.environ["BEHIND_PROXY"] = "1"; os.environ.pop("TOKEN", None)
+        d.Srv, d.TOKEN, d.check_bind.generated = FakeSrv, "", False
+        tok_path = os.path.join(os.path.dirname(os.path.abspath(d.__file__)), ".datalens-token")
+        try:
+            sys.argv = ["datalens.py"]
+            with contextlib.redirect_stdout(_io.StringIO()) as cap: d.main()
+            out = cap.getvalue()
+            self.assertNotIn(d.TOKEN, out)                 # the token itself is never printed
+            self.assertNotIn("?token=", out)               # no tokenized URL either
+            self.assertIn(".datalens-token", out)
+            self.assertEqual(stat.S_IMODE(os.stat(tok_path).st_mode), 0o600)
+            self.assertEqual(open(tok_path).read().strip(), d.TOKEN)
+        finally:
+            sys.argv = ["datalens.py"]
+            d.Srv, d.TOKEN, d.check_bind.generated = old_srv, old_token, old_gen
+            for k, v in old_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+            if os.path.exists(tok_path): os.unlink(tok_path)
+
+    def test_auth_fail_throttles_after_limit(self):
+        d.AUTH_FAILS.clear()
+        try:
+            for i in range(10): self.assertFalse(d.auth_fail("1.2.3.4"), i)   # first 10 failures: plain 401
+            self.assertTrue(d.auth_fail("1.2.3.4"))                            # 11th: throttled
+            self.assertFalse(d.auth_fail("5.6.7.8"))                           # per-IP, not global
+        finally: d.AUTH_FAILS.clear()
+
+    def test_readme_asset_links_exist(self):
+        import re, os
+        root = os.path.dirname(os.path.abspath(__file__))
+        readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+        links = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme)
+        self.assertTrue(links, "no image links found in README")   # the check must not silently pass on an empty match
+        for l in links:
+            self.assertFalse(l.endswith(".png"), l)   # the web editor cannot host binaries: screenshots are SVG
+            self.assertTrue(os.path.exists(os.path.join(root, l)), l)
+
+class V01921(unittest.TestCase):
+    """Cyber LOW on v0.19.20: a pre-existing world-readable .datalens-token must be forced back to 0600 on rewrite."""
+
+    def test_preexisting_loose_token_file_tightened(self):
+        import sys, os, io as _io, contextlib, stat
+        class FakeSrv:
+            def __init__(self, a, h): pass
+            def serve_forever(self): pass
+        old_env = {k: os.environ.get(k) for k in ("HOST", "BEHIND_PROXY", "TOKEN")}
+        old_srv, old_token = d.Srv, d.TOKEN
+        os.environ["HOST"] = "0.0.0.0"; os.environ["BEHIND_PROXY"] = "1"; os.environ.pop("TOKEN", None)
+        d.Srv, d.TOKEN = FakeSrv, ""
+        tok_path = os.path.join(os.path.dirname(os.path.abspath(d.__file__)), ".datalens-token")
+        try:
+            with open(tok_path, "w") as f: f.write("old-stale-token\n")
+            os.chmod(tok_path, 0o644)   # the loose pre-existing file from the cyber report
+            sys.argv = ["datalens.py"]
+            with contextlib.redirect_stdout(_io.StringIO()): d.main()
+            self.assertEqual(stat.S_IMODE(os.stat(tok_path).st_mode), 0o600)   # tightened, not inherited
+            self.assertEqual(open(tok_path).read().strip(), d.TOKEN)           # fresh token, not the stale one
+        finally:
+            sys.argv = ["datalens.py"]
+            d.Srv, d.TOKEN = old_srv, old_token
+            for k, v in old_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+            if os.path.exists(tok_path): os.unlink(tok_path)
+
 if __name__ == "__main__": unittest.main()
