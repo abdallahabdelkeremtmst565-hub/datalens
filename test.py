@@ -1369,6 +1369,10 @@ class V01927(unittest.TestCase):
         self.assertIn("run", d.weak_token("0123456789abcdef"))   # direct runs still named as runs
         self.assertEqual(d.weak_token("x9Kq2vLm8Tz4RwPa"), "")   # real variety still passes
         self.assertEqual(d.weak_token("zYxWvUtSrQpOnMlK").count("run"), 1)   # v0.19.27 mixed-case run still refused
+        # Pally v0.19.28: separator-obfuscated words collapse before the scan
+        self.assertIn("password", d.weak_token("x9p-a-s-s-w-o-r-dKq2v"))   # dashes do not hide a common word
+        self.assertIn("substitution", d.weak_token("x9p-4-s-s-w-0-r-dKq2v"))   # dashes plus leet still collapse
+        self.assertEqual(d.weak_token("x9Kq-2vLm-8Tz4-RwPa"), "")   # a strong hyphenated token is not a false positive
 
     def test_readme_accuracy(self):
         rd = open("README.md").read()
