@@ -9,10 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.21"
+__version__ = "0.19.23"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
+MIN_TOKEN_LEN = 16   # an operator-set token shorter than this is refused at startup (guessable tokens are worse than generated ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 URI = "file:datalens_mem?mode=memory&cache=shared"
 DB = sqlite3.connect(URI, uri=True, check_same_thread=False)   # writer / keeper connection
@@ -820,6 +821,11 @@ def to_csv(table):
 
 # ---------- HTTP ----------
 CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+LOGIN_HTML = ("<!doctype html><html><head><meta charset=utf-8><title>DataLens login</title></head><body>"
+              "<h1>DataLens</h1><p>This instance is protected by a token. Paste it to continue; it is stored as an "
+              "HttpOnly cookie and never appears in the page URL.</p>"
+              "<form method=post action=/login><input type=password name=token autocomplete=current-password autofocus>"
+              "<button type=submit>Log in</button></form></body></html>")   # no styling: CSP allows no inline style or script
 def _read(name):
     with open(os.path.join(HERE, name), "rb") as f: return f.read()
 
@@ -841,17 +847,40 @@ class H(BaseHTTPRequestHandler):
         if not TOKEN: return True
         got = self.headers.get("Authorization", "").removeprefix("Bearer ") or (re.search(r"dl_token=([^;]+)", self.headers.get("Cookie", "")) or [None, ""])[1]
         return hmac.compare_digest(got.encode(), TOKEN.encode())
+    def _cookie_flags(self):
+        """HttpOnly + SameSite=Strict always; Secure only when the request really arrived over TLS: either forced with
+        COOKIE_SECURE=1, or the explicitly trusted proxy (BEHIND_PROXY=1) says X-Forwarded-Proto: https. An untrusted
+        X-Forwarded-Proto header is never believed, so the cookie is never marked Secure on a plain-HTTP deployment
+        where the browser would then refuse to store it."""
+        f = "; HttpOnly; SameSite=Strict; Path=/"
+        if os.environ.get("COOKIE_SECURE") or (os.environ.get("BEHIND_PROXY") == "1" and self.headers.get("X-Forwarded-Proto", "").lower() == "https"): f += "; Secure"
+        return f
+    def _login(self):
+        """Cookie-only login: the form posts the token here, the cookie carries it from then on, and the token never
+        appears in a URL at all (unlike the one-time ?token= link, which can land in proxy logs)."""
+        if self.headers.get("Origin") and urlparse(self.headers["Origin"]).netloc.lower() != self.headers.get("Host", "").lower(): return self._send(403, {"error": "cross-origin"})
+        try: n = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError: n = -1
+        if n < 0 or n > 4096: return self._send(400, {"error": "bad length"})
+        got = parse_qs(self.rfile.read(n).decode("utf-8", "replace")).get("token", [""])[0]
+        if hmac.compare_digest(got.encode(), TOKEN.encode()):
+            self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_token=" + TOKEN + self._cookie_flags()})
+        elif auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
+        else: self._send(401, LOGIN_HTML, "text/html")
+    def _host_allowed(self):
+        host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
+        return host in ALLOWED_HOSTS
     def _guard(self):
         u = urlparse(self.path)
-        host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
-        if host not in ALLOWED_HOSTS: self._send(403, {"error": "bad host"}); return None   # DNS-rebinding guard
+        if not self._host_allowed(): self._send(403, {"error": "bad host"}); return None   # DNS-rebinding guard
         org = self.headers.get("Origin")
         if self.command == "POST" and org and urlparse(org).netloc.lower() != self.headers.get("Host", "").lower(): self._send(403, {"error": "cross-origin"}); return None
 
         if TOKEN and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
-            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"dl_token={TOKEN}; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if os.environ.get("COOKIE_SECURE") else "")}); return None
+            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_token=" + TOKEN + self._cookie_flags()}); return None   # one-time link: move the token into a cookie, then strip it from the address bar
         if not self._authed():
             if auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
+            elif self.command in ("GET", "HEAD") and not u.path.startswith(("/api/", "/export/")): self._send(401, LOGIN_HTML, "text/html")   # browsers get the cookie-only login form, not a JSON error
             else: self._send(401, {"error": "token required"})
             return None
         return u
@@ -888,6 +917,8 @@ class H(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
         except Exception as e: self._send(400, {"error": str(e)})
     def do_POST(self):
+        if not self._host_allowed(): return self._send(403, {"error": "bad host"})   # the DNS-rebinding guard runs before EVERY route, /login included (cyber)
+        if TOKEN and urlparse(self.path).path == "/login": return self._login()   # the login form must reach here unauthenticated
         u = self._guard()
         if not u: return
         try:
@@ -955,6 +986,8 @@ def check_bind(host):
     """Non-loopback binds need a token AND an explicit proxy/TLS acknowledgment (BEHIND_PROXY=1); refuse otherwise.
     Sets check_bind.loopback so main() can phrase its banner; returns True when the bind is non-local."""
     global TOKEN
+    if TOKEN and len(TOKEN) < MIN_TOKEN_LEN:
+        raise SystemExit("refusing a weak TOKEN (%d characters): set at least %d random characters, or unset TOKEN and one will be generated for a public bind." % (len(TOKEN), MIN_TOKEN_LEN))
     host_l = host.lower()
     check_bind.loopback = host_l in LOOPBACK_HOSTS
     if check_bind.loopback: return False
