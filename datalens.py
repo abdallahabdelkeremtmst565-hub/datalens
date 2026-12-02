@@ -9,13 +9,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.26"
+__version__ = "0.19.27"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
 MIN_TOKEN_LEN = 16   # an operator-set token shorter than this is refused at startup (guessable tokens are worse than generated ones)
 COMMON_WORDS = ("password", "qwerty", "letmein", "changeme", "welcome", "iloveyou", "admin", "secret", "dragon",
                 "monkey", "football", "sunshine", "master", "shadow", "superman", "hunter", "trustno1")   # classic top-password list
+
+def _adjacent_run(s):
+    """Longest same-direction run of alphabetically/digitally adjacent characters."""
+    best, cur, direction = 1, 1, 0
+    for a, b in zip(s, s[1:]):
+        diff = ord(b) - ord(a)
+        if diff in (1, -1) and diff == direction: cur += 1
+        elif diff in (1, -1): cur, direction = 2, diff
+        else: cur, direction = 1, 0
+        if cur > best: best = cur
+    return best
 def weak_token(t):
     """Why an operator token is too weak, or "" when it passes. Weak means: under MIN_TOKEN_LEN, fewer than 8
     distinct characters, a common password word, an ascending/descending run of 4+ characters (0123456789abcdef
@@ -26,14 +37,11 @@ def weak_token(t):
     low = t.lower()
     for w in COMMON_WORDS:
         if w in low: return "contains the common word " + repr(w)
-    best, cur, direction = 1, 1, 0   # longest same-direction run of alphabetically/digitally adjacent characters
-    for a, b in zip(t, t[1:]):
-        diff = ord(b) - ord(a)
-        if diff in (1, -1) and diff == direction: cur += 1
-        elif diff in (1, -1): cur, direction = 2, diff
-        else: cur, direction = 1, 0
-        if cur > best: best = cur
-    if best >= 4: return "an ascending or descending run of %d adjacent characters" % best
+    leet = low.translate(str.maketrans({"4": "a", "0": "o", "3": "e", "1": "i", "5": "s", "7": "t", "$": "s", "@": "a", "8": "b", "6": "g", "2": "z"}))
+    for w in COMMON_WORDS:
+        if w in leet: return "contains the common word " + repr(w) + " with letter-for-digit substitutions"   # p4ssw0rd is still password (cyber v0.19.27)
+    if _adjacent_run(low) >= 4: return "an ascending or descending run of %d adjacent characters" % _adjacent_run(low)   # case-insensitive: zYxWvUtSrQpOnMlK is the same descending run (cyber v0.19.27)
+    if max(_adjacent_run(low[::2]), _adjacent_run(low[1::2])) >= 4: return "an alternating sequence (every second character forms a run, like a1b2c3d4)"   # cyber v0.19.27
     if t in (t + t)[1:-1]: return "a shorter block repeated to reach the length"
     return ""
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1050,7 +1058,12 @@ def auth_fail(ip, limit=10, window=600):
     """Basic rate limiting on token failures: over `limit` failures per `window` seconds from one IP is throttled (429)."""
     now = CLOCK()
     with LOCK:
-        if len(AUTH_FAILS) > 10000: AUTH_FAILS.clear()   # one bucket per failing IP; bound the map before it can grow teeth
+        if len(AUTH_FAILS) > 10000:   # bound the map WITHOUT resetting live lockouts (cyber v0.19.27): expire dead buckets
+            for k0, (n0, s0) in list(AUTH_FAILS.items()):   # first, then evict non-locked buckets oldest-first - an active
+                if now - s0 > window: del AUTH_FAILS[k0]   # locked bucket is only ever evicted by 10000+ OTHER locked buckets
+            if len(AUTH_FAILS) > 10000:
+                order = sorted(AUTH_FAILS, key=lambda k0: (AUTH_FAILS[k0][0] >= limit, AUTH_FAILS[k0][1]))
+                for k0 in order[:len(AUTH_FAILS) - 10000]: del AUTH_FAILS[k0]
         n, start = AUTH_FAILS.get(ip, (0, now))
         if now - start > window: n, start = 0, now
         AUTH_FAILS[ip] = (n + 1, start)
