@@ -8,7 +8,7 @@ from numparse import num, num_eu, _trim, clean, column_decimal_comma, parse_colu
 
 
 def _ad(g):
-    """ASCII digits only: Python str.isdigit() accepts Arabic-Indic digits, the parsers (and JS \d) refuse them."""
+    r"""ASCII digits only: Python str.isdigit() accepts Arabic-Indic digits, the parsers (and JS \d) refuse them."""
     return g.isascii() and g.isdigit()
 
 
