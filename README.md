@@ -30,8 +30,8 @@ python3 datalens.py sample/sales.csv sample/regions.csv   # two files: the Joins
 |---|---|---|
 | `PORT` | 8765 | Port |
 | `HOST` | 127.0.0.1 | Bind address. A non-loopback address is REFUSED unless it has a token and `BEHIND_PROXY=1` acknowledging the HTTPS proxy. A generated token is written to `.datalens-token` (0600 permissions), never printed |
-| `TOKEN` | none | Require `Authorization: Bearer` on every request (no cookie is set for Bearer - send the header each time) or the login form (which sets a session cookie). A `TOKEN` you set yourself must be at least 16 characters with real variety - short or repeated-pattern tokens are refused at startup |
-| `ALLOW_URL_TOKEN` | off | Set to `1` to allow one-time `/?token=` links (they set a session cookie and redirect to `/`). Off by default: prefer the login form or `Authorization: Bearer`, because the first `?token=` URL can reach proxy and access logs |
+| `TOKEN` | none | Require `Authorization: Bearer` on every request (no cookie is set for Bearer - send the header each time) or the login form (which sets a session cookie). A `TOKEN` you set yourself must be at least 16 characters with real variety - short or repeated-pattern tokens are refused at startup. The refusal is a heuristic screen for predictable shapes (runs like `0123`, alternating sequences like `a1b2c3d4`, common words, and letter-for-digit substitutions like `p4ssw0rd`), not a strength guarantee - use a generated random token |
+| `ALLOW_URL_TOKEN` | off | Set to `1` to allow one-time `/?token=` links (they set a session cookie and redirect to `/`). Prefer the login form or `Authorization: Bearer`: a `?token=` URL can reach proxy and access logs and sits in browser history, which is why it is off by default |
 | `MAX_UPLOAD_MB` | 20 | Upload size cap |
 
 ## Screenshots
@@ -80,10 +80,17 @@ The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to anothe
 2. **HTTPS reverse proxy:** keep DataLens on `127.0.0.1`, let the proxy terminate TLS and add rate limiting. Caddy example:
    ```
    data.example.com {
-       rate_limit {remote_host} 60r/m   # needs the caddy-ratelimit plugin; nginx: limit_req
+       rate_limit {                       # needs the caddy-ratelimit plugin: xcaddy build --with github.com/mholt/caddy-ratelimit
+           zone per_client {
+               key    {http.request.remote.host}   # one bucket per client IP
+               window 1m
+               events 60
+           }
+       }
        reverse_proxy 127.0.0.1:8765
    }
    ```
+   (nginx: `limit_req_zone $binary_remote_addr`.)
    Then start DataLens with `TOKEN=... ALLOWED_HOSTS=data.example.com BEHIND_PROXY=1 python3 datalens.py`. When the trusted proxy forwards `X-Forwarded-Proto: https`, the login cookie is automatically marked `Secure` (HTTPS-only); `COOKIE_SECURE=1` forces that flag if your proxy does not forward the header. See the protected-proxy deployment section below.
 3. Binding a non-loopback address without `BEHIND_PROXY=1` is refused at startup; with it, a token is required (generated when `TOKEN` is unset, and written to `.datalens-token` with 0600 permissions - never printed to the logs). Failed token attempts are rate limited: 10 failures per 10 minutes from one IP locks that IP out until the window expires - during a lockout even a correct token gets 429 (the token is not even checked). Login sessions expire after 12 hours and can be revoked: `POST /logout` invalidates the session server-side and clears the cookie.
 
@@ -92,9 +99,9 @@ The server speaks plain HTTP. On `127.0.0.1` that is fine. If you bind to anothe
 One shared dataset, stated up front: remote mode has no accounts and no per-user isolation, so everyone who gets in sees and can overwrite the same tables. A protected deployment is one HTTPS proxy in front of one instance for one person or one trusting team - not a multi-user service.
 
 - Run DataLens on `127.0.0.1` with `TOKEN=...` (or the generated `.datalens-token`), let the proxy terminate TLS, and set `BEHIND_PROXY=1` plus `ALLOWED_HOSTS=` your public host name.
-- **Logging in:** the two routes that keep the token out of every URL are `Authorization: Bearer <token>` (API use) and the login form at `/` (paste the token; it sets an `HttpOnly; SameSite=Strict` session cookie without the token ever appearing in a URL). One-time `https://host/?token=...` links exist but are OFF by default (`ALLOW_URL_TOKEN=1` enables them): they redirect to the clean `/` with the same cookie, yet the first URL itself can still reach proxy and access logs. Sessions expire after 12 hours and `POST /logout` revokes them; the cookie carries a session id, never the token itself.
+- **Logging in:** the two routes that keep the token out of every URL are `Authorization: Bearer <token>` (API use) and the login form at `/` (paste the token; it sets an `HttpOnly; SameSite=Strict` session cookie without the token ever appearing in a URL). One-time `https://host/?token=...` links exist but are OFF by default (`ALLOW_URL_TOKEN=1` enables them): they redirect to the clean `/` with the same cookie, yet the first URL itself can still reach proxy and access logs and sits in browser history - which is why those links are off by default. Sessions expire after 12 hours and `POST /logout` revokes them; the cookie carries a session id, never the token itself.
 - With `BEHIND_PROXY=1` and `X-Forwarded-Proto: https` from the proxy, the cookie gets the `Secure` attribute automatically; `COOKIE_SECURE=1` forces it. Without TLS the flag is never set, so local use keeps working.
-- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then a lockout where even a correct token gets 429 until the window expires). Only a wrong credential that was actually presented counts - a bare request with no token at all never touches the bucket, so an unauthenticated crawler cannot trigger a lockout. With `BEHIND_PROXY=1` the bucket is still shared: every visitor arrives from the proxy's IP, so ten wrong-token guesses by anyone behind that proxy lock out every visitor behind it until the window expires. Real request rate limiting belongs to the proxy (the Caddy example above), and because the failure bucket is shared behind it, add per-client limiting there keyed by the real client address (nginx `limit_req_zone $binary_remote_addr`, Caddy `rate_limit` by client IP, or your proxy's equivalent) so one visitor's guesses cannot exhaust the bucket for everyone.
+- Rate limiting note: DataLens throttles failed token attempts itself (10 per 10 minutes per socket IP, then a lockout where even a correct token gets 429 until the window expires). Only a wrong credential that was actually presented counts - a bare request with no token at all never touches the bucket, so an unauthenticated crawler cannot trigger a lockout. With `BEHIND_PROXY=1` the bucket is still shared: every visitor arrives from the proxy's IP, so ten wrong-token guesses by anyone behind that proxy lock out every visitor behind it until the window expires. Real request rate limiting belongs to the proxy (the Caddy example above), and because the failure bucket is shared behind it, add per-client limiting there keyed by the real client address (nginx `limit_req_zone $binary_remote_addr`, Caddy `rate_limit` by client IP, or your proxy's equivalent) so one visitor's guesses cannot exhaust the bucket for everyone. Per-client limits at the proxy only reduce how fast bad guesses arrive - they do NOT remove the shared-proxy-IP lockout itself, since every visitor's failures still land in one bucket at the proxy's IP.
 
 One shared dataset: remote mode has no accounts and no per-user isolation. Everyone with the token sees every uploaded file, and uploads replace the same shared tables. It is single-tenant by design; do not share one instance between people.
 
