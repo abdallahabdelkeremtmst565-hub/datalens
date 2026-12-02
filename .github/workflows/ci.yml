@@ -8,8 +8,8 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5 (v5.1.0), pinned to an immutable commit SHA
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1   # v6 (v6.3.0), pinned to an immutable commit SHA
         with:
           python-version: ${{ matrix.python }}
       - name: Install poppler (PDF tests) and openpyxl (builds the spreadsheet fixture only)
@@ -21,8 +21,8 @@ jobs:
   browser:
     runs-on: ubuntu-24.04   # google-chrome is preinstalled on the runner
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5 (v5.1.0), pinned to an immutable commit SHA
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1   # v6 (v6.3.0), pinned to an immutable commit SHA
         with:
           python-version: "3.12"
       - name: Log the Chrome version (debug info for the e2e job)
