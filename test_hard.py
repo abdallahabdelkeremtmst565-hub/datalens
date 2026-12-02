@@ -41,6 +41,18 @@ def as_fraction(got):
 
 
 class TestDsumDavgOracle(unittest.TestCase):
+    def test_fuzz_nul_csv_and_bad_part_read(self):
+        with self.assertRaises(ValueError): d.convert("o.csv", b"\x00")   # NUL hit the dialect peek, not the guarded main loop
+        import io as _io, zipfile as _zf
+        b = _io.BytesIO()
+        with _zf.ZipFile(b, "w") as z: z.writestr("xl/sharedStrings.xml", "<sst/>")
+        raw = bytearray(b.getvalue()); i = raw.find(b"xl/sharedStrings.xml")
+        raw[i:i+4] = b"xl/x"   # local header name differs from the central directory
+        with self.assertRaises(ValueError): d.convert("o.xlsx", bytes(raw))   # BadZipFile from the part READ, normalized
+        b = _io.BytesIO()
+        with _zf.ZipFile(b, "w", _zf.ZIP_BZIP2) as z: z.writestr("word/document.xml", "<w:document xmlns:w='x'><w:body/></w:document>" * 20)
+        raw = bytearray(b.getvalue()); raw[70] ^= 0xFF   # smash the compressed payload: the decompressor fails mid-part
+        with self.assertRaises(ValueError): d.convert("o.docx", bytes(raw))   # OSError from the decompressor, normalized
     def setUp(self): reset()
 
     def _mixed_values(self, n, rng):
