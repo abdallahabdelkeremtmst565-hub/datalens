@@ -9,11 +9,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.23"
+__version__ = "0.19.24"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
 MIN_TOKEN_LEN = 16   # an operator-set token shorter than this is refused at startup (guessable tokens are worse than generated ones)
+def weak_token(t):
+    """Trivially weak operator tokens: under MIN_TOKEN_LEN, or fewer than 8 distinct characters (repeated characters or short patterns are guessable however long they are)."""
+    return len(t) < MIN_TOKEN_LEN or len(set(t)) < 8
 HERE = os.path.dirname(os.path.abspath(__file__))
 URI = "file:datalens_mem?mode=memory&cache=shared"
 DB = sqlite3.connect(URI, uri=True, check_same_thread=False)   # writer / keeper connection
@@ -845,8 +848,10 @@ class H(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b)
     def _authed(self):
         if not TOKEN: return True
-        got = self.headers.get("Authorization", "").removeprefix("Bearer ") or (re.search(r"dl_token=([^;]+)", self.headers.get("Cookie", "")) or [None, ""])[1]
-        return hmac.compare_digest(got.encode(), TOKEN.encode())
+        got = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        if got: return hmac.compare_digest(got.encode(), TOKEN.encode())
+        sid = (re.search(r"dl_session=([A-Za-z0-9_-]+)", self.headers.get("Cookie", "")) or [None, ""])[1]
+        return bool(sid) and session_valid(sid)   # the cookie holds a revocable, expiring session id, not the token
     def _cookie_flags(self):
         """HttpOnly + SameSite=Strict always; Secure only when the request really arrived over TLS: either forced with
         COOKIE_SECURE=1, or the explicitly trusted proxy (BEHIND_PROXY=1) says X-Forwarded-Proto: https. An untrusted
@@ -862,11 +867,17 @@ class H(BaseHTTPRequestHandler):
         try: n = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError: n = -1
         if n < 0 or n > 4096: return self._send(400, {"error": "bad length"})
+        if locked_out(self.client_address[0]): return self._send(429, {"error": "too many failed token attempts; slow down"})   # locked: the token is not even checked
         got = parse_qs(self.rfile.read(n).decode("utf-8", "replace")).get("token", [""])[0]
         if hmac.compare_digest(got.encode(), TOKEN.encode()):
-            self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_token=" + TOKEN + self._cookie_flags()})
+            self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_session=" + session_new() + self._cookie_flags()})
         elif auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
         else: self._send(401, LOGIN_HTML, "text/html")
+    def _logout(self):
+        """Revoke the session server-side and expire the cookie; a copied cookie is dead from then on."""
+        m = re.search(r"dl_session=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
+        if m: session_drop(m[1])
+        self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_session=" + self._cookie_flags() + "; Max-Age=0"})
     def _host_allowed(self):
         host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
         return host in ALLOWED_HOSTS
@@ -876,8 +887,9 @@ class H(BaseHTTPRequestHandler):
         org = self.headers.get("Origin")
         if self.command == "POST" and org and urlparse(org).netloc.lower() != self.headers.get("Host", "").lower(): self._send(403, {"error": "cross-origin"}); return None
 
-        if TOKEN and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
-            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_token=" + TOKEN + self._cookie_flags()}); return None   # one-time link: move the token into a cookie, then strip it from the address bar
+        if locked_out(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"}); return None   # locked: the token is not even checked (cyber)
+        if TOKEN and os.environ.get("ALLOW_URL_TOKEN") == "1" and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
+            self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_session=" + session_new() + self._cookie_flags()}); return None   # one-time link (opt-in): move the token into a session cookie, then strip it from the address bar
         if not self._authed():
             if auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
             elif self.command in ("GET", "HEAD") and not u.path.startswith(("/api/", "/export/")): self._send(401, LOGIN_HTML, "text/html")   # browsers get the cookie-only login form, not a JSON error
@@ -921,6 +933,7 @@ class H(BaseHTTPRequestHandler):
         if TOKEN and urlparse(self.path).path == "/login": return self._login()   # the login form must reach here unauthenticated
         u = self._guard()
         if not u: return
+        if u.path == "/logout": return self._logout()
         try:
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0: raise ValueError("bad length")
@@ -973,6 +986,37 @@ class Srv(ThreadingHTTPServer):
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 AUTH_FAILS = {}
+SESSIONS = {}   # session id -> monotonic expiry; the cookie carries only the id, never the token
+SESSION_TTL = 12 * 3600   # a login lives 12 hours server-side, then the cookie is dead even if copied
+SESSION_MAX = 1024
+
+def session_new():
+    with LOCK:
+        now = time.monotonic()
+        for s, exp in list(SESSIONS.items()):
+            if exp <= now: del SESSIONS[s]
+        if len(SESSIONS) >= SESSION_MAX: del SESSIONS[min(SESSIONS, key=SESSIONS.get)]   # evict the soonest-expiring
+        sid = secrets.token_urlsafe(24); SESSIONS[sid] = now + SESSION_TTL
+        return sid
+
+def session_valid(sid):
+    with LOCK:
+        exp = SESSIONS.get(sid)
+        if exp is None: return False
+        if exp <= time.monotonic(): del SESSIONS[sid]; return False
+        return True
+
+def session_drop(sid):
+    with LOCK: SESSIONS.pop(sid, None)
+
+def locked_out(ip, limit=10, window=600):
+    """True while a bucket is over the failure limit: the token is not even CHECKED until the window expires,
+    so a correct token during a lockout still gets 429 (cyber)."""
+    now = time.monotonic()
+    with LOCK:
+        n, start = AUTH_FAILS.get(ip, (0, now))
+        return now - start <= window and n >= limit
+
 def auth_fail(ip, limit=10, window=600):
     """Basic rate limiting on token failures: over `limit` failures per `window` seconds from one IP is throttled (429)."""
     now = time.monotonic()
@@ -986,14 +1030,18 @@ def check_bind(host):
     """Non-loopback binds need a token AND an explicit proxy/TLS acknowledgment (BEHIND_PROXY=1); refuse otherwise.
     Sets check_bind.loopback so main() can phrase its banner; returns True when the bind is non-local."""
     global TOKEN
-    if TOKEN and len(TOKEN) < MIN_TOKEN_LEN:
-        raise SystemExit("refusing a weak TOKEN (%d characters): set at least %d random characters, or unset TOKEN and one will be generated for a public bind." % (len(TOKEN), MIN_TOKEN_LEN))
+    if TOKEN and weak_token(TOKEN):
+        why = "only %d distinct characters" % len(set(TOKEN)) if len(TOKEN) >= MIN_TOKEN_LEN else "only %d characters" % len(TOKEN)
+        raise SystemExit("refusing a weak TOKEN (%s): set at least %d random characters with real variety - a repeated pattern is not a token - or unset TOKEN and one will be generated for a public bind." % (why, MIN_TOKEN_LEN))
     host_l = host.lower()
     check_bind.loopback = host_l in LOOPBACK_HOSTS
     if check_bind.loopback: return False
     if os.environ.get("BEHIND_PROXY") != "1":
         raise SystemExit("refusing to bind a non-local address (%s): this server speaks plain HTTP with one shared token and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and set BEHIND_PROXY=1 to acknowledge, or bind 127.0.0.1." % host)
-    if not TOKEN: TOKEN = secrets.token_urlsafe(16); check_bind.generated = True
+    if not TOKEN:
+        TOKEN = secrets.token_urlsafe(16)
+        while weak_token(TOKEN): TOKEN = secrets.token_urlsafe(16)   # the generated token must pass the same bar (essentially always does)
+        check_bind.generated = True
     ALLOWED_HOSTS.add(host_l)
     return True
 
