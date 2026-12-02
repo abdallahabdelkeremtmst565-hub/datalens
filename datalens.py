@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.19"
+__version__ = "0.19.21"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -850,7 +850,10 @@ class H(BaseHTTPRequestHandler):
 
         if TOKEN and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
             self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": f"dl_token={TOKEN}; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if os.environ.get("COOKIE_SECURE") else "")}); return None
-        if not self._authed(): self._send(401, {"error": "token required"}); return None
+        if not self._authed():
+            if auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
+            else: self._send(401, {"error": "token required"})
+            return None
         return u
     def do_HEAD(self): self.do_GET()
     def do_GET(self):
@@ -938,6 +941,16 @@ class Srv(ThreadingHTTPServer):
         finally: self._busy.release()
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+AUTH_FAILS = {}
+def auth_fail(ip, limit=10, window=600):
+    """Basic rate limiting on token failures: over `limit` failures per `window` seconds from one IP is throttled (429)."""
+    now = time.monotonic()
+    with LOCK:
+        if len(AUTH_FAILS) > 10000: AUTH_FAILS.clear()   # one bucket per failing IP; bound the map before it can grow teeth
+        n, start = AUTH_FAILS.get(ip, (0, now))
+        if now - start > window: n, start = 0, now
+        AUTH_FAILS[ip] = (n + 1, start)
+        return n + 1 > limit
 def check_bind(host):
     """Non-loopback binds need a token AND an explicit proxy/TLS acknowledgment (BEHIND_PROXY=1); refuse otherwise.
     Sets check_bind.loopback so main() can phrase its banner; returns True when the bind is non-local."""
@@ -947,7 +960,7 @@ def check_bind(host):
     if check_bind.loopback: return False
     if os.environ.get("BEHIND_PROXY") != "1":
         raise SystemExit("refusing to bind a non-local address (%s): this server speaks plain HTTP with one shared token and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and set BEHIND_PROXY=1 to acknowledge, or bind 127.0.0.1." % host)
-    if not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
+    if not TOKEN: TOKEN = secrets.token_urlsafe(16); check_bind.generated = True
     ALLOWED_HOSTS.add(host_l)
     return True
 
@@ -978,7 +991,13 @@ def main():
     check_bind(host)
     ingest_argv(sys.argv[1:])
     if check_bind.loopback is False:
-        print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts, no rate limiting and no per-user isolation. Keep it behind the HTTPS reverse proxy you acknowledged with BEHIND_PROXY=1 (see README) and do not share it between people.")
-    print(f"DataLens {__version__} on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
+        print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts and no per-user isolation: everyone with the token sees the same uploaded data. Keep it behind the HTTPS reverse proxy you acknowledged with BEHIND_PROXY=1 (see README) and do not share it between people.")
+    if getattr(check_bind, "generated", False):   # the token goes to a 0600 file, never the logs: logs get shared, the file does not
+        tok_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".datalens-token")
+        fd = os.open(tok_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)   # a pre-existing 0644 file keeps its mode through O_TRUNC - force it back
+        with os.fdopen(fd, "w") as f: f.write(TOKEN + "\n")
+        print("Public bind needs a token. Generated one and wrote it to", tok_path, "(mode 0600) - it is not printed here.")
+    print(f"DataLens {__version__} on http://{host}:{port}" + (" (token auth on)" if TOKEN else ""))
     Srv((host, port), H).serve_forever()
 if __name__ == "__main__": main()
