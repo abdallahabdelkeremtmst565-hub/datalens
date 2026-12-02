@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.24"
+__version__ = "0.19.25"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -846,6 +846,14 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         for k, v in {"Content-Type": ctype + "; charset=utf-8", "Content-Length": len(b), "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Content-Security-Policy": CSP, "X-Frame-Options": "DENY", **(extra or {})}.items(): self.send_header(k, str(v))
         self.end_headers(); self.wfile.write(b)
+    def _presented_credential(self, u):
+        """Only a credential that was actually PRESENTED counts toward the failure bucket (cyber v0.19.25): a bare
+        request with no token must not, or one unauthenticated crawler behind the shared proxy IP locks every visitor out.
+        A ?token= param counts only when the opt-in URL login is on; with it off the param is ignored entirely, so a
+        crawler cannot burn the bucket by appending junk parameters."""
+        if self.headers.get("Authorization", "").removeprefix("Bearer "): return True
+        if re.search(r"dl_session=([A-Za-z0-9_-]+)", self.headers.get("Cookie", "")): return True
+        return bool(TOKEN and os.environ.get("ALLOW_URL_TOKEN") == "1" and parse_qs(u.query).get("token", [""])[0])
     def _authed(self):
         if not TOKEN: return True
         got = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -871,7 +879,7 @@ class H(BaseHTTPRequestHandler):
         got = parse_qs(self.rfile.read(n).decode("utf-8", "replace")).get("token", [""])[0]
         if hmac.compare_digest(got.encode(), TOKEN.encode()):
             self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_session=" + session_new() + self._cookie_flags()})
-        elif auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
+        elif got and auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})   # an empty post presents nothing: no bucket (v0.19.25)
         else: self._send(401, LOGIN_HTML, "text/html")
     def _logout(self):
         """Revoke the session server-side and expire the cookie; a copied cookie is dead from then on."""
@@ -891,7 +899,7 @@ class H(BaseHTTPRequestHandler):
         if TOKEN and os.environ.get("ALLOW_URL_TOKEN") == "1" and u.path == "/" and parse_qs(u.query).get("token", [""])[0] and hmac.compare_digest(parse_qs(u.query)["token"][0].encode(), TOKEN.encode()):
             self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": "dl_session=" + session_new() + self._cookie_flags()}); return None   # one-time link (opt-in): move the token into a session cookie, then strip it from the address bar
         if not self._authed():
-            if auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
+            if self._presented_credential(u) and auth_fail(self.client_address[0]): self._send(429, {"error": "too many failed token attempts; slow down"})
             elif self.command in ("GET", "HEAD") and not u.path.startswith(("/api/", "/export/")): self._send(401, LOGIN_HTML, "text/html")   # browsers get the cookie-only login form, not a JSON error
             else: self._send(401, {"error": "token required"})
             return None
