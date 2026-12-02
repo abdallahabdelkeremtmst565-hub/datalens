@@ -9,14 +9,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.25"
+__version__ = "0.19.26"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
 MIN_TOKEN_LEN = 16   # an operator-set token shorter than this is refused at startup (guessable tokens are worse than generated ones)
+COMMON_WORDS = ("password", "qwerty", "letmein", "changeme", "welcome", "iloveyou", "admin", "secret", "dragon",
+                "monkey", "football", "sunshine", "master", "shadow", "superman", "hunter", "trustno1")   # classic top-password list
 def weak_token(t):
-    """Trivially weak operator tokens: under MIN_TOKEN_LEN, or fewer than 8 distinct characters (repeated characters or short patterns are guessable however long they are)."""
-    return len(t) < MIN_TOKEN_LEN or len(set(t)) < 8
+    """Why an operator token is too weak, or "" when it passes. Weak means: under MIN_TOKEN_LEN, fewer than 8
+    distinct characters, a common password word, an ascending/descending run of 4+ characters (0123456789abcdef
+    is 16 distinct characters and still instant to guess), or a block repeated to reach the length (Pally v0.19.26).
+    A predictable pattern is guessable however long it is; the generated token re-rolls until it passes the same bar."""
+    if len(t) < MIN_TOKEN_LEN: return "only %d characters" % len(t)
+    if len(set(t)) < 8: return "only %d distinct characters" % len(set(t))
+    low = t.lower()
+    for w in COMMON_WORDS:
+        if w in low: return "contains the common word " + repr(w)
+    best, cur, direction = 1, 1, 0   # longest same-direction run of alphabetically/digitally adjacent characters
+    for a, b in zip(t, t[1:]):
+        diff = ord(b) - ord(a)
+        if diff in (1, -1) and diff == direction: cur += 1
+        elif diff in (1, -1): cur, direction = 2, diff
+        else: cur, direction = 1, 0
+        if cur > best: best = cur
+    if best >= 4: return "an ascending or descending run of %d adjacent characters" % best
+    if t in (t + t)[1:-1]: return "a shorter block repeated to reach the length"
+    return ""
 HERE = os.path.dirname(os.path.abspath(__file__))
 URI = "file:datalens_mem?mode=memory&cache=shared"
 DB = sqlite3.connect(URI, uri=True, check_same_thread=False)   # writer / keeper connection
@@ -849,11 +868,12 @@ class H(BaseHTTPRequestHandler):
     def _presented_credential(self, u):
         """Only a credential that was actually PRESENTED counts toward the failure bucket (cyber v0.19.25): a bare
         request with no token must not, or one unauthenticated crawler behind the shared proxy IP locks every visitor out.
-        A ?token= param counts only when the opt-in URL login is on; with it off the param is ignored entirely, so a
-        crawler cannot burn the bucket by appending junk parameters."""
+        A ?token= param counts only when the opt-in URL login is on AND the request is for the root, the one path
+        where the URL login is honored (Pally v0.19.26): anywhere else the param is ignored entirely, so a crawler
+        cannot burn the bucket by appending junk parameters to API URLs."""
         if self.headers.get("Authorization", "").removeprefix("Bearer "): return True
         if re.search(r"dl_session=([A-Za-z0-9_-]+)", self.headers.get("Cookie", "")): return True
-        return bool(TOKEN and os.environ.get("ALLOW_URL_TOKEN") == "1" and parse_qs(u.query).get("token", [""])[0])
+        return bool(TOKEN and os.environ.get("ALLOW_URL_TOKEN") == "1" and u.path == "/" and parse_qs(u.query).get("token", [""])[0])
     def _authed(self):
         if not TOKEN: return True
         got = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -995,12 +1015,13 @@ class Srv(ThreadingHTTPServer):
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 AUTH_FAILS = {}
 SESSIONS = {}   # session id -> monotonic expiry; the cookie carries only the id, never the token
+CLOCK = time.monotonic   # the one time base for lockout windows and session expiry; tests inject a fake clock here instead of mutating bucket internals (Pally v0.19.26)
 SESSION_TTL = 12 * 3600   # a login lives 12 hours server-side, then the cookie is dead even if copied
 SESSION_MAX = 1024
 
 def session_new():
     with LOCK:
-        now = time.monotonic()
+        now = CLOCK()
         for s, exp in list(SESSIONS.items()):
             if exp <= now: del SESSIONS[s]
         if len(SESSIONS) >= SESSION_MAX: del SESSIONS[min(SESSIONS, key=SESSIONS.get)]   # evict the soonest-expiring
@@ -1011,7 +1032,7 @@ def session_valid(sid):
     with LOCK:
         exp = SESSIONS.get(sid)
         if exp is None: return False
-        if exp <= time.monotonic(): del SESSIONS[sid]; return False
+        if exp <= CLOCK(): del SESSIONS[sid]; return False
         return True
 
 def session_drop(sid):
@@ -1020,14 +1041,14 @@ def session_drop(sid):
 def locked_out(ip, limit=10, window=600):
     """True while a bucket is over the failure limit: the token is not even CHECKED until the window expires,
     so a correct token during a lockout still gets 429 (cyber)."""
-    now = time.monotonic()
+    now = CLOCK()
     with LOCK:
         n, start = AUTH_FAILS.get(ip, (0, now))
         return now - start <= window and n >= limit
 
 def auth_fail(ip, limit=10, window=600):
     """Basic rate limiting on token failures: over `limit` failures per `window` seconds from one IP is throttled (429)."""
-    now = time.monotonic()
+    now = CLOCK()
     with LOCK:
         if len(AUTH_FAILS) > 10000: AUTH_FAILS.clear()   # one bucket per failing IP; bound the map before it can grow teeth
         n, start = AUTH_FAILS.get(ip, (0, now))
@@ -1038,8 +1059,8 @@ def check_bind(host):
     """Non-loopback binds need a token AND an explicit proxy/TLS acknowledgment (BEHIND_PROXY=1); refuse otherwise.
     Sets check_bind.loopback so main() can phrase its banner; returns True when the bind is non-local."""
     global TOKEN
-    if TOKEN and weak_token(TOKEN):
-        why = "only %d distinct characters" % len(set(TOKEN)) if len(TOKEN) >= MIN_TOKEN_LEN else "only %d characters" % len(TOKEN)
+    why = weak_token(TOKEN) if TOKEN else ""
+    if why:
         raise SystemExit("refusing a weak TOKEN (%s): set at least %d random characters with real variety - a repeated pattern is not a token - or unset TOKEN and one will be generated for a public bind." % (why, MIN_TOKEN_LEN))
     host_l = host.lower()
     check_bind.loopback = host_l in LOOPBACK_HOSTS
