@@ -1173,35 +1173,38 @@ class V01924(HTTPTests):
 
     def test_lockout_blocks_even_correct_token(self):
         # every request here arrives from 127.0.0.1 - exactly the several-users-behind-one-proxy-IP bucket (cyber)
-        for _ in range(10):
-            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer wrong"})[0], 401)
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)   # correct token, still locked
-        st, _ = self._headers("POST", "/login", "token=tok123")
-        self.assertEqual(st, 429)   # the login form is locked too: the token is not even compared
-        d.AUTH_FAILS["127.0.0.1"] = (10, time.monotonic() - 601)   # window expired
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # lockout lifts
+        t0 = [time.monotonic()]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]   # injected clock: no bucket internals touched (v0.19.26)
+        try:
+            for _ in range(10):
+                self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer wrong"})[0], 401)
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)   # correct token, still locked
+            st, _ = self._headers("POST", "/login", "token=tok123")
+            self.assertEqual(st, 429)   # the login form is locked too: the token is not even compared
+            t0[0] += 601   # window expired
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # lockout lifts
+        finally: d.CLOCK = old_clock
 
     def test_sessions_expire_and_logout_revokes(self):
-        st, hd = self._headers("POST", "/login", "token=tok123")
-        cookie = hd["set-cookie"].split(";")[0]
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 200)
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_session=forged"})[0], 401)
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_token=tok123"})[0], 401)   # the old bare-token cookie is gone
-        sid = cookie.split("=", 1)[1]
-        d.SESSIONS[sid] = time.monotonic() - 1   # server-side expiry: a copied cookie dies on schedule
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)
-        st, hd = self._headers("POST", "/login", "token=tok123"); cookie = hd["set-cookie"].split(";")[0]
-        st, hd = self._headers("POST", "/logout", "", {"Cookie": cookie})
-        self.assertEqual(st, 303); self.assertIn("Max-Age=0", hd["set-cookie"])
-        self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)   # revoked server-side
+        t0 = [time.monotonic()]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]   # injected clock: no session internals touched (v0.19.26)
+        try:
+            st, hd = self._headers("POST", "/login", "token=tok123")
+            cookie = hd["set-cookie"].split(";")[0]
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 200)
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_session=forged"})[0], 401)
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_token=tok123"})[0], 401)   # the old bare-token cookie is gone
+            t0[0] += d.SESSION_TTL + 1   # server-side expiry: a copied cookie dies on schedule
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)
+            st, hd = self._headers("POST", "/login", "token=tok123"); cookie = hd["set-cookie"].split(";")[0]
+            st, hd = self._headers("POST", "/logout", "", {"Cookie": cookie})
+            self.assertEqual(st, 303); self.assertIn("Max-Age=0", hd["set-cookie"])
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)   # revoked server-side
+        finally: d.CLOCK = old_clock
 
     def test_weak_token_patterns_refused(self):
         old = d.TOKEN
         try:
-            for weak in ("a" * 16, "abcd" * 4, "0123456789abcdef"[:16]):
-                if weak == "0123456789abcdef": continue   # 16 distinct: acceptable variety
+            for weak in ("a" * 16, "abcd" * 4, "0123456789abcdef"):   # 16 distinct characters is not enough: an obvious sequence is still weak (Pally v0.19.26)
                 d.TOKEN = weak; self.assertRaises(SystemExit, d.check_bind, "127.0.0.1")
-            d.TOKEN = "0123456789abcdef"; d.check_bind("127.0.0.1")   # varied and long enough: accepted
         finally: d.TOKEN = old
 
 class V01925(HTTPTests):
@@ -1250,4 +1253,73 @@ class V01925(HTTPTests):
             self.assertEqual(self.req("GET", "/?token=wrong")[0], 401)   # opt-in off: the param is ignored entirely
         self.assertNotIn("127.0.0.1", d.AUTH_FAILS)   # a crawler cannot burn the bucket with junk parameters
 
+class V01926(HTTPTests):
+    """Pally v0.19.26: ?token= counts only where URL login is honored (the root), predictable tokens are
+    refused, lockout/session boundaries are tested with an injected clock, README Bearer/proxy notes pinned."""
+
+    def setUp(self): d.AUTH_FAILS.clear(); d.SESSIONS.clear(); self._old_u = os.environ.pop("ALLOW_URL_TOKEN", None)
+    def tearDown(self):
+        d.AUTH_FAILS.clear(); d.SESSIONS.clear(); os.environ.pop("ALLOW_URL_TOKEN", None)
+        if self._old_u is not None: os.environ["ALLOW_URL_TOKEN"] = self._old_u
+
+    def test_url_token_off_root_never_counts(self):
+        os.environ["ALLOW_URL_TOKEN"] = "1"
+        for _ in range(15):   # a CORRECT token on a non-root path gets 401 (URL login is honored only at /) and no bucket entry
+            self.assertEqual(self.req("GET", "/api/tables?token=tok123")[0], 401)
+        self.assertNotIn("127.0.0.1", d.AUTH_FAILS)
+        for _ in range(15):   # a wrong one off-root is ignored too: junk params cannot burn the bucket
+            self.assertEqual(self.req("GET", "/api/tables?token=wrong")[0], 401)
+        self.assertNotIn("127.0.0.1", d.AUTH_FAILS)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # no lockout
+        st, hd = self._headers("GET", "/?token=tok123")   # the root still honors the one-time link
+        self.assertEqual(st, 302); self.assertIn("dl_session=", hd["set-cookie"])
+        for _ in range(10):   # and the root still counts real guesses
+            self.assertEqual(self.req("GET", "/?token=wrong")[0], 401)
+        self.assertTrue(d.locked_out("127.0.0.1"))
+
+    def test_predictable_tokens_refused(self):
+        self.assertEqual(d.weak_token("x9Kq2vLm8Tz4RwPa"), "")   # strong: no reason
+        for weak, why in (("0123456789abcdef", "run"), ("abcdefghijklmnop", "run"), ("zyxwvutsrqponmlk", "run"),
+                          ("x9Kq2vLmx9Kq2vLm", "repeated"), ("Password!z9Xq2vLm8T", "common word")):
+            self.assertIn(why, d.weak_token(weak), weak)
+        old = d.TOKEN
+        try:
+            for weak in ("0123456789abcdef", "abcdefghijklmnop", "zyxwvutsrqponmlk", "x9Kq2vLmx9Kq2vLm", "Password!z9Xq2vLm8T"):
+                d.TOKEN = weak
+                with self.assertRaises(SystemExit, msg=weak): d.check_bind("127.0.0.1")
+            d.TOKEN = "x9Kq2vLm8Tz4RwPa"; self.assertFalse(d.check_bind("127.0.0.1"))   # real variety still accepted
+        finally: d.TOKEN = old
+
+    def test_lockout_window_boundary_with_injected_clock(self):
+        t0 = [5000.0]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]
+        try:
+            for _ in range(10):
+                self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer wrong"})[0], 401)
+            self.assertTrue(d.locked_out("127.0.0.1"))
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)
+            t0[0] += 600   # the window edge itself is still inside the lockout (now - start <= window)
+            self.assertTrue(d.locked_out("127.0.0.1"))
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)
+            t0[0] += 0.001   # just past the edge: the lockout lifts exactly on schedule
+            self.assertFalse(d.locked_out("127.0.0.1"))
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)
+        finally: d.CLOCK = old_clock
+
+    def test_session_ttl_boundary_with_injected_clock(self):
+        t0 = [9000.0]; old_clock = d.CLOCK; d.CLOCK = lambda: t0[0]
+        try:
+            st, hd = self._headers("POST", "/login", "token=tok123")
+            self.assertEqual(st, 303)
+            cookie = hd["set-cookie"].split(";")[0]
+            t0[0] += d.SESSION_TTL - 0.001   # one tick before expiry: still valid
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 200)
+            t0[0] += 0.002   # one tick past: the cookie is dead exactly on schedule
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": cookie})[0], 401)
+        finally: d.CLOCK = old_clock
+
+    def test_readme_bearer_and_per_client_notes(self):
+        rd = open(os.path.join(os.path.dirname(os.path.abspath(d.__file__)), "README.md"), encoding="utf-8").read()
+        self.assertNotIn("either sets a session cookie", rd)   # Bearer never sets a cookie: the old claim was wrong (Pally)
+        self.assertIn("no cookie is set for Bearer", rd)
+        self.assertIn("limit_req_zone", rd); self.assertIn("per-client", rd)   # per-client limiting at the proxy is documented
 if __name__ == "__main__": unittest.main()
