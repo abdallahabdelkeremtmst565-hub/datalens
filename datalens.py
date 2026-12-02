@@ -2,14 +2,14 @@
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.10+). See README for upstream credits."""
-import csv, datetime, decimal, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, zlib, hmac, secrets
+import csv, datetime, decimal, heapq, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, zlib, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.27"
+__version__ = "0.19.28"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -35,11 +35,13 @@ def weak_token(t):
     if len(t) < MIN_TOKEN_LEN: return "only %d characters" % len(t)
     if len(set(t)) < 8: return "only %d distinct characters" % len(set(t))
     low = t.lower()
+    squashed = re.sub(r"[^a-z0-9]", "", low)   # separator games collapse before the word scan: p-a-s-s-w-o-r-d is still password (Pally v0.19.28)
     for w in COMMON_WORDS:
-        if w in low: return "contains the common word " + repr(w)
-    leet = low.translate(str.maketrans({"4": "a", "0": "o", "3": "e", "1": "i", "5": "s", "7": "t", "$": "s", "@": "a", "8": "b", "6": "g", "2": "z"}))
+        if w in low or w in squashed: return "contains the common word " + repr(w)
+    tr = str.maketrans({"4": "a", "0": "o", "3": "e", "1": "i", "5": "s", "7": "t", "$": "s", "@": "a", "8": "b", "6": "g", "2": "z"})
+    leet, leet_squashed = low.translate(tr), squashed.translate(tr)
     for w in COMMON_WORDS:
-        if w in leet: return "contains the common word " + repr(w) + " with letter-for-digit substitutions"   # p4ssw0rd is still password (cyber v0.19.27)
+        if w in leet or w in leet_squashed: return "contains the common word " + repr(w) + " with letter-for-digit substitutions"   # p4ssw0rd and p-4-s-s-w-0-r-d are still password (cyber v0.19.27 / Pally v0.19.28)
     if _adjacent_run(low) >= 4: return "an ascending or descending run of %d adjacent characters" % _adjacent_run(low)   # case-insensitive: zYxWvUtSrQpOnMlK is the same descending run (cyber v0.19.27)
     if max(_adjacent_run(low[::2]), _adjacent_run(low[1::2])) >= 4: return "an alternating sequence (every second character forms a run, like a1b2c3d4)"   # cyber v0.19.27
     if t in (t + t)[1:-1]: return "a shorter block repeated to reach the length"
@@ -1062,8 +1064,8 @@ def auth_fail(ip, limit=10, window=600):
             for k0, (n0, s0) in list(AUTH_FAILS.items()):   # first, then evict non-locked buckets oldest-first - an active
                 if now - s0 > window: del AUTH_FAILS[k0]   # locked bucket is only ever evicted by 10000+ OTHER locked buckets
             if len(AUTH_FAILS) > 10000:
-                order = sorted(AUTH_FAILS, key=lambda k0: (AUTH_FAILS[k0][0] >= limit, AUTH_FAILS[k0][1]))
-                for k0 in order[:len(AUTH_FAILS) - 10000]: del AUTH_FAILS[k0]
+                n_evict = len(AUTH_FAILS) - 10000
+                for k0 in heapq.nsmallest(n_evict, AUTH_FAILS, key=lambda k0: (AUTH_FAILS[k0][0] >= limit, AUTH_FAILS[k0][1])): del AUTH_FAILS[k0]   # partial selection, not a full sort under the lock: same victims (non-locked first, then oldest), O(n log n_evict) (Pally v0.19.28)
         n, start = AUTH_FAILS.get(ip, (0, now))
         if now - start > window: n, start = 0, now
         AUTH_FAILS[ip] = (n + 1, start)
