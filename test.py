@@ -1204,4 +1204,50 @@ class V01924(HTTPTests):
             d.TOKEN = "0123456789abcdef"; d.check_bind("127.0.0.1")   # varied and long enough: accepted
         finally: d.TOKEN = old
 
+class V01925(HTTPTests):
+    """Cyber v0.19.25: a bare request with no credential never counts toward the failure bucket - one
+    unauthenticated crawler behind the shared proxy IP must not lock every visitor out."""
+
+    def setUp(self): d.AUTH_FAILS.clear(); d.SESSIONS.clear(); self._old_u = os.environ.pop("ALLOW_URL_TOKEN", None)
+    def tearDown(self):
+        d.AUTH_FAILS.clear(); d.SESSIONS.clear()
+        if self._old_u is not None: os.environ["ALLOW_URL_TOKEN"] = self._old_u
+
+    def test_no_token_requests_never_count(self):
+        # the crawler case: 30 bare requests, every one a plain 401, none throttled, the bucket untouched
+        for _ in range(30):
+            self.assertEqual(self.req("GET", "/api/tables")[0], 401)
+            self.assertEqual(self.req("GET", "/")[0], 401)
+        self.assertNotIn("127.0.0.1", d.AUTH_FAILS)
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 200)   # no lockout
+
+    def test_wrong_presented_tokens_still_count(self):
+        for _ in range(10):
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer wrong"})[0], 401)
+        self.assertTrue(d.locked_out("127.0.0.1"))
+        self.assertEqual(self.req("GET", "/api/tables", headers={"Authorization": "Bearer tok123"})[0], 429)   # lockout intact for real guessing
+
+    def test_bogus_session_cookie_counts_as_presented(self):
+        for _ in range(10):
+            self.assertEqual(self.req("GET", "/api/tables", headers={"Cookie": "dl_session=forged"})[0], 401)
+        self.assertTrue(d.locked_out("127.0.0.1"))
+
+    def test_login_form_empty_post_does_not_count_but_wrong_token_does(self):
+        for _ in range(15):
+            self.assertEqual(self._headers("POST", "/login", "token=")[0], 401)   # an empty post presents nothing
+        self.assertNotIn("127.0.0.1", d.AUTH_FAILS)
+        for _ in range(10):
+            self.assertEqual(self._headers("POST", "/login", "token=wrong")[0], 401)
+        self.assertTrue(d.locked_out("127.0.0.1"))
+
+    def test_url_token_param_counts_only_when_opted_in(self):
+        os.environ["ALLOW_URL_TOKEN"] = "1"
+        for _ in range(10):
+            self.assertEqual(self.req("GET", "/?token=wrong")[0], 401)
+        self.assertTrue(d.locked_out("127.0.0.1"))   # opt-in on: a wrong URL token is a real guess
+        d.AUTH_FAILS.clear(); os.environ.pop("ALLOW_URL_TOKEN")
+        for _ in range(15):
+            self.assertEqual(self.req("GET", "/?token=wrong")[0], 401)   # opt-in off: the param is ignored entirely
+        self.assertNotIn("127.0.0.1", d.AUTH_FAILS)   # a crawler cannot burn the bucket with junk parameters
+
 if __name__ == "__main__": unittest.main()
