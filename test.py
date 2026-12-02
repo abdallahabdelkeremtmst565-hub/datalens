@@ -438,7 +438,9 @@ class HTTPTests(unittest.TestCase):
         import threading, http.client
         d.TOKEN = "tok123"; cls.srv = d.Srv(("127.0.0.1", 0), d.H); cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        d.META.clear(); d.ingest("s.csv", b"region,amount\nA,1\nB,2\n")
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')   # a subclass may run right after another server class with no T in between
+        d.ingest("s.csv", b"region,amount\nA,1\nB,2\n")
     @classmethod
     def tearDownClass(cls): cls.srv.shutdown(); d.TOKEN = ""
     def req(self, method, path, body=None, headers=None):
@@ -805,7 +807,7 @@ class PallyV013(unittest.TestCase):
             os.environ["BEHIND_PROXY"] = "1"
             self.assertTrue(d.check_bind("0.0.0.0")); self.assertTrue(d.TOKEN)   # acknowledged: token generated
             self.assertIn("0.0.0.0", d.ALLOWED_HOSTS)
-            d.TOKEN = "mine"; self.assertTrue(d.check_bind("10.0.0.5")); self.assertEqual(d.TOKEN, "mine")
+            d.TOKEN = "mine-strong-token-16+"; self.assertTrue(d.check_bind("10.0.0.5")); self.assertEqual(d.TOKEN, "mine-strong-token-16+")   # an operator token at least MIN_TOKEN_LEN long is kept as-is
         finally:
             d.TOKEN = old_tok; os.environ.clear(); os.environ.update(old_env); d.ALLOWED_HOSTS.clear(); d.ALLOWED_HOSTS.update(old_hosts)
 
@@ -1068,4 +1070,81 @@ class V01921(unittest.TestCase):
                 else: os.environ[k] = v
             if os.path.exists(tok_path): os.unlink(tok_path)
 
+class V01922(HTTPTests):
+    """v0.19.22 (Pally): cookie login flow, Secure flag rules, README throttle wording. Inherits the HTTP harness."""
+
+    def setUp(self): d.AUTH_FAILS.clear()
+    def tearDown(self): d.AUTH_FAILS.clear()
+
+    def _headers(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, path, body, headers or {}); r = c.getresponse(); r.read()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}
+
+    def test_url_token_sets_httponly_cookie_and_strips_url(self):
+        st, hd = self._headers("GET", "/?token=tok123")
+        self.assertEqual(st, 302); self.assertEqual(hd["location"], "/")
+        sc = hd["set-cookie"]
+        self.assertIn("dl_token=tok123", sc); self.assertIn("HttpOnly", sc); self.assertIn("SameSite=Strict", sc)
+        self.assertNotIn("tok123", hd["location"])   # the token leaves the address bar and later server logs
+        st, _ = self._headers("GET", "/api/tables", headers={"Cookie": "dl_token=tok123"})
+        self.assertEqual(st, 200)   # the cookie alone authenticates
+
+    def test_login_form_and_post(self):
+        st, body = self.req("GET", "/")
+        self.assertEqual(st, 401); self.assertIn(b'action=/login', body)   # browsers get the form, not a JSON error
+        st, body = self.req("GET", "/api/tables")
+        self.assertEqual(st, 401); self.assertNotIn(b"login", body.lower())   # API clients still get JSON
+        st, hd = self._headers("POST", "/login", "token=tok123", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 303); self.assertEqual(hd["location"], "/"); self.assertIn("HttpOnly", hd["set-cookie"])
+        st, _ = self._headers("POST", "/login", "token=wrong", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 401)
+        st, _ = self._headers("POST", "/login", "token=tok123", {"Origin": "http://evil.example"})
+        self.assertEqual(st, 403)   # same cross-origin guard as everything else
+
+    def test_secure_cookie_only_over_trusted_tls(self):
+        old = os.environ.get("BEHIND_PROXY")
+        os.environ["BEHIND_PROXY"] = "1"
+        try:
+            st, hd = self._headers("GET", "/?token=tok123", headers={"X-Forwarded-Proto": "https"})
+            self.assertIn("; Secure", hd["set-cookie"])   # trusted proxy says TLS: cookie is HTTPS-only
+            st, hd = self._headers("POST", "/login", "token=tok123", {"X-Forwarded-Proto": "https"})
+            self.assertIn("; Secure", hd["set-cookie"])
+        finally:
+            if old is None: os.environ.pop("BEHIND_PROXY", None)
+            else: os.environ["BEHIND_PROXY"] = old
+        st, hd = self._headers("GET", "/?token=tok123", headers={"X-Forwarded-Proto": "https"})
+        self.assertNotIn("; Secure", hd["set-cookie"])   # header alone, proxy not trusted: no Secure (plain-HTTP deploys keep working)
+
+    def test_readme_throttle_and_proxy_docs(self):
+        rd = open(os.path.join(os.path.dirname(os.path.abspath(d.__file__)), "README.md"), encoding="utf-8").read()
+        self.assertNotIn("no rate limiting, no accounts", rd)   # the contradiction Pally flagged
+        self.assertIn("failed-auth throttle only", rd)
+        self.assertIn("Protected-proxy deployment", rd)
+        self.assertIn("can still reach proxy and access logs", rd)   # the first-URL caveat is documented
+        self.assertIn("Authorization: Bearer", rd)
+
+class V01923(HTTPTests):
+    """Cyber v0.19.23: the host guard runs before the /login route; weak operator tokens are refused at startup."""
+    def test_login_runs_host_guard(self):
+        body = "token=tok123"   # a VALID token must still not bypass the DNS-rebinding guard
+        self.assertEqual(self.req("POST", "/login", body, {"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.req("POST", "/login", body)[0], 303)   # same request, proper Host: works
+    def test_weak_token_refused(self):
+        old = d.TOKEN
+        try:
+            d.TOKEN = "short"
+            self.assertRaises(SystemExit, d.check_bind, "127.0.0.1")
+            os.environ["BEHIND_PROXY"] = "1"
+            self.assertRaises(SystemExit, d.check_bind, "0.0.0.0")   # weak token refused, never auto-kept
+        finally:
+            d.TOKEN = old; os.environ.pop("BEHIND_PROXY", None)
+        self.assertEqual(d.TOKEN, old)   # the refusal never mutates the token
+    def test_strong_token_accepted(self):
+        old = d.TOKEN
+        try:
+            d.TOKEN = "x" * d.MIN_TOKEN_LEN
+            self.assertFalse(d.check_bind("127.0.0.1"))   # loopback with a strong token: no refusal
+        finally: d.TOKEN = old
 if __name__ == "__main__": unittest.main()
