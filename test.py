@@ -909,7 +909,7 @@ class V0195(unittest.TestCase):
             self.assertTrue(any(l.startswith("skipped") and "evil.zip" in l for l in lines), lines)
             self.assertTrue(any(l.startswith("skipped") and "gone.csv" in l for l in lines), lines)
             self.assertTrue(any(l.startswith("loaded") and "ok" in l for l in lines), lines)   # the file after the bad ones still loaded
-            self.assertIn("ok", [t.rsplit("_", 0)[0] for t in d.META] or d.META)
+            self.assertIn("ok", d.META)   # setUp isolates the DB, so the good file's table is named exactly "ok"
 
     def test_cli_read_capped_when_file_grows(self):
         import tempfile
@@ -952,5 +952,40 @@ class V0196(unittest.TestCase):
             lines = out.getvalue().splitlines()
             self.assertTrue(any(l.startswith("skipped") and "bad.xlsx" in l for l in lines), lines)
             self.assertTrue(any(l.startswith("loaded") for l in lines), lines)   # the file after it still loaded
+
+class NamingContract(unittest.TestCase):
+    """The ingest() table-naming contract, pinned so a reviewer can read it from the tests:
+    names come from the file stem (plus the sheet title for multi-table files), pass through
+    clean_name, never carry a trailing/leading underscore, and dedup as name, name_2, name_3."""
+
+    def setUp(self):
+        d.META.clear()
+        for (n,) in d.DB.execute("select name from sqlite_master where type='table'").fetchall(): d.DB.execute(f'drop table "{n}"')
+
+    def test_csv_name_is_normalized_stem(self):
+        self.assertEqual(d.ingest("My Data.csv", b"a\n1\n"), ["my_data"])
+
+    def test_names_never_end_with_underscore(self):
+        for f in ["sales.csv", "Weird  Name .csv", "__x__.csv"]:
+            for name in d.ingest(f, b"a\n1\n"): self.assertFalse(name.endswith("_") or name.startswith("_"), (f, name))
+
+    def test_dedup_suffix_scheme(self):
+        self.assertEqual(d.ingest("s.csv", b"a\n1\n"), ["s"])
+        self.assertEqual(d.ingest("s.csv", b"a\n2\n"), ["s_2"])
+        self.assertEqual(d.ingest("s.csv", b"a\n3\n"), ["s_3"])
+
+    def test_xlsx_sheet_title_is_normalized(self):
+        try: import openpyxl
+        except ImportError: self.skipTest("openpyxl not installed")
+        def wb_with(title):
+            import io as _io
+            wb = openpyxl.Workbook(); ws = wb.active; ws.title = title
+            ws.append(["a"]); ws.append([1])
+            b = _io.BytesIO(); wb.save(b); return b.getvalue()
+        self.assertEqual(d.ingest("b.xlsx", wb_with("Q1")), ["b_q1"])
+        try: data = wb_with("Q1 ")   # a trailing space in the sheet title must not leave "b_q1_"
+        except ValueError: self.skipTest("openpyxl rejects this sheet title")
+        names = d.ingest("b2.xlsx", data)
+        self.assertEqual(len(names), 1); self.assertFalse(names[0].endswith("_"), names)
 
 if __name__ == "__main__": unittest.main()
