@@ -2,14 +2,14 @@
 """DataLens: drop in CSV / Excel / Word / PDF / JSON files, browse them as tables,
 query them with read-only SQL, ask in plain English, and chart the answer.
 Zero third-party dependencies (Python 3.10+). See README for upstream credits."""
-import csv, datetime, decimal, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, hmac, secrets
+import csv, datetime, decimal, io, json, math, os, re, sqlite3, subprocess, sys, threading, zipfile, zlib, hmac, secrets
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "0.19.12"
+__version__ = "0.19.16"
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 MAX_ROWS = 5000          # rows returned per query
 TOKEN = os.environ.get("TOKEN") or ""
@@ -63,7 +63,7 @@ def rows_from_csv(data):
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
-    out = Grid(); seen = 0; cells = 0; wide = False; clipped = False
+    out = Grid(); seen = 0; cells = 0; wide = False; clipped = False; full = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
@@ -71,10 +71,11 @@ def rows_from_csv(data):
             if len(r) > MAX_COLS: wide = True; r = r[:MAX_COLS]
             # count ACTUAL parsed cells row by row: ragged rows (narrow header, wide body or the
             # reverse) are charged what they really hold, never a running-max-width estimate
-            if len(out) <= MAX_ROW_LOAD and cells + len(r) <= MAX_CELLS:
+            if not full and len(out) <= MAX_ROW_LOAD and cells + len(r) <= MAX_CELLS:
                 if max(map(len, r), default=0) > MAX_CELL_CHARS:
                     clipped = True; r = [c[:MAX_CELL_CHARS] for c in r]
                 out.append(r); cells += len(r)
+            else: full = True   # the first row that does not fit ENDS loading: loaded rows are always a true prefix, so "first N of M" is exact
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
     nn = []
@@ -278,7 +279,8 @@ def tables_from_docx(data):
             if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
     def end(n):
         if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
-            st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS]); st["cell"] = None
+            if st["row"] is not None: st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS])   # a <tc> with no <tr> is dropped, not crashed on (fuzz find)
+            st["cell"] = None
         elif n == "tr" and st["depth"] == 1 and st["row"] is not None:
             if st["row"]:
                 st["seen"] += 1; st["width"] = max(st["width"], len(st["row"]))
@@ -362,7 +364,8 @@ def tables_from_json(data):
         nonlocal clipped
         if isinstance(v, (dict, list)): v = json.dumps(v)
         if v is None: return ""
-        if isinstance(v, str) and len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
+        if not isinstance(v, str): return str(v)   # every loader yields text cells; JSON scalars are no exception (fuzz find: [{"":1}] put an int in the grid)
+        if len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
         return v
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
     extra = f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""
@@ -374,8 +377,10 @@ def convert(filename, data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     ext = os.path.splitext(filename.lower())[1]
     if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
-    if ext == ".xlsx": return tables_from_xlsx(data)
-    if ext == ".docx": return tables_from_docx(data)
+    if ext in (".xlsx", ".docx"):
+        try: return tables_from_xlsx(data) if ext == ".xlsx" else tables_from_docx(data)
+        except (NotImplementedError, RuntimeError, zlib.error) as e:   # zipfile/zlib reject a hostile container with these, not BadZipFile
+            raise ValueError("not a supported %s file: %s" % (ext, str(e)[:120])) from None
     if ext == ".pdf": return tables_from_pdf(data)
     if ext == ".json": return tables_from_json(data)
     raise ValueError("Unsupported file type: " + (ext or "none"))
@@ -915,8 +920,12 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"} | {h.strip().lower() for h in 
 class Srv(ThreadingHTTPServer):
     """Thread-per-connection, but capped: at most 64 requests being worked on; the rest wait in the accept queue."""
     daemon_threads = True; request_queue_size = 256   # pending connections wait here instead of being refused
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k); self._busy = threading.BoundedSemaphore(64); self._uploads = threading.BoundedSemaphore(3)   # at most 3 uploads parsed at once: 3 x MAX_UPLOAD of RAM
+    def __init__(self, addr, *a, **k):
+        if ":" in str(addr[0]):   # an IPv6 bind needs AF_INET6; the default AF_INET crashes on "::1"
+            import socket
+            self.address_family = socket.AF_INET6
+        super().__init__(addr, *a, **k)
+        self._busy = threading.BoundedSemaphore(64); self._uploads = threading.BoundedSemaphore(3)   # at most 3 uploads parsed at once: 3 x MAX_UPLOAD of RAM
     def process_request(self, req, addr):
         self._busy.acquire()
         try: super().process_request(req, addr)
@@ -924,6 +933,36 @@ class Srv(ThreadingHTTPServer):
     def process_request_thread(self, req, addr):
         try: super().process_request_thread(req, addr)
         finally: self._busy.release()
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+def check_bind(host):
+    """Non-loopback binds need a token AND an explicit proxy/TLS acknowledgment (BEHIND_PROXY=1); refuse otherwise.
+    Sets check_bind.loopback so main() can phrase its banner; returns True when the bind is non-local."""
+    global TOKEN
+    host_l = host.lower()
+    check_bind.loopback = host_l in LOOPBACK_HOSTS
+    if check_bind.loopback: return False
+    if os.environ.get("BEHIND_PROXY") != "1":
+        raise SystemExit("refusing to bind a non-local address (%s): this server speaks plain HTTP with one shared token and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and set BEHIND_PROXY=1 to acknowledge, or bind 127.0.0.1." % host)
+    if not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
+    ALLOWED_HOSTS.add(host_l)
+    return True
+
+def ingest_argv(files):
+    """Load argv files one by one: a hostile container or a vanished path skips with a one-liner, never a traceback, never aborts the rest."""
+    total = 0
+    for f in files:
+        try:
+            size = os.path.getsize(f)
+            if size > MAX_INPUT: print(f"skipped {f}: larger than {MAX_INPUT // 1024 // 1024} MB"); continue   # checked before reading a byte
+            total += size
+            if total > MAX_TOTAL_INPUT: print(f"skipped {f} and the rest: total input over {MAX_TOTAL_INPUT // 1024 // 1024} MB"); break
+            with open(f, "rb") as fh: data = fh.read(MAX_INPUT + 1)   # capped: a file that grows after the size check is still refused
+            if len(data) > MAX_INPUT: print(f"skipped {f}: larger than {MAX_INPUT // 1024 // 1024} MB"); continue
+            print("loaded", ingest(f, data))
+        except (ValueError, OSError, zipfile.BadZipFile) as e:   # BadZipFile is not a ValueError: a smashed central directory must skip, not abort
+            print(f"skipped {f}: {str(e)[:200]}")
+    return total
 
 def main():
     global TOKEN
@@ -933,17 +972,10 @@ def main():
         resource.setrlimit(resource.RLIMIT_AS, (min(soft, 2 * 1024**3) if soft >= 0 else 2 * 1024**3, hard))   # a runaway allocation fails the query instead of killing the process
     except Exception: pass
     port = int(os.environ.get("PORT", "8765")); host = os.environ.get("HOST", "127.0.0.1")
-    if host not in ("127.0.0.1", "localhost") and not TOKEN: TOKEN = secrets.token_urlsafe(16); print("Public bind needs a token. Generated:", TOKEN)
-    if host not in ("127.0.0.1", "localhost"): ALLOWED_HOSTS.add(host.lower())
-    total = 0
-    for f in sys.argv[1:]:
-        size = os.path.getsize(f)
-        if size > MAX_INPUT: print(f"skipped {f}: larger than {MAX_INPUT // 1024 // 1024} MB"); continue   # checked before reading a byte
-        total += size
-        if total > MAX_TOTAL_INPUT: print(f"skipped {f} and the rest: total input over {MAX_TOTAL_INPUT // 1024 // 1024} MB"); break
-        print("loaded", ingest(f, open(f, "rb").read()))
-    if host not in ("127.0.0.1", "localhost"):
-        print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts, no rate limiting and no per-user isolation. Put it behind an HTTPS reverse proxy (see README) and do not share it between people.")
+    check_bind(host)
+    ingest_argv(sys.argv[1:])
+    if check_bind.loopback is False:
+        print("WARNING: bound to a non-local address. This server speaks plain HTTP, has one shared token, no accounts, no rate limiting and no per-user isolation. Keep it behind the HTTPS reverse proxy you acknowledged with BEHIND_PROXY=1 (see README) and do not share it between people.")
     print(f"DataLens {__version__} on http://{host}:{port}" + (f"/?token={TOKEN}" if TOKEN else ""))
     Srv((host, port), H).serve_forever()
 if __name__ == "__main__": main()
